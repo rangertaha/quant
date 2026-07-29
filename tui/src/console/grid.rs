@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::trie::Chord;
-use super::widget::{Align, Cell, Row, Tone};
+use super::row::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
 
 /// A grid column: a data key plus how to present it.

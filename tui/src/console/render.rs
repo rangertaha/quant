@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
-use super::widget::{self, Align, Cell, DataMode, Row, Snapshot, Store, Tone};
+use super::row::{Align, Cell, DataMode, Row, Tone};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -125,8 +125,6 @@ pub(crate) struct Ctx<'a> {
     /// container may override tokens for its subtree and the walk has to be
     /// able to hand its children a different one. `Theme` is `Copy`.
     theme: Theme,
-    snap: &'a Snapshot,
-    store: &'a mut Store,
     hits: &'a mut Vec<LeafHit>,
     /// A rename in progress, drawn in place of the name it is replacing.
     rename: Option<&'a Rename>,
@@ -159,16 +157,9 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(
-        theme: Theme,
-        snap: &'a Snapshot,
-        store: &'a mut Store,
-        hits: &'a mut Vec<LeafHit>,
-    ) -> Ctx<'a> {
+    pub(crate) fn new(theme: Theme, hits: &'a mut Vec<LeafHit>) -> Ctx<'a> {
         Ctx {
             theme,
-            snap,
-            store,
             hits,
             rename: None,
             scroll: None,
@@ -315,22 +306,13 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     let Tile::Leaf { id, widget, .. } = tile else {
         return;
     };
-    let (theme, snap) = (cx.theme, cx.snap);
-    // Ensure a held instance (carries cursor/mode state); build one for a leaf
-    // the store hasn't synced yet.
-    if !cx.store.contains_key(id) {
-        if let Some(w) = widget::build(&widget.kind, &widget.config) {
-            cx.store.insert(*id, w);
-        }
-    }
+    let theme = cx.theme;
     let renaming = Rename::label_for(cx.rename, RenameTarget::Pane(*id));
-    // The trading mode of the widget's data drives its border tint: LIVE reads
-    // red (money at risk), TESTING amber, paper/other plain.
-    let dmode = cx
-        .store
-        .get(id)
-        .map(|w| w.data_mode(snap))
-        .unwrap_or(DataMode::Other);
+    // The trading mode of the pane's data drives its border tint: LIVE reads
+    // red (money at risk), TESTING amber, paper/other plain. With the data
+    // layer gone, only what the pane's own config DECLARES is left — which is
+    // the half that can only ever make the frame louder, never calmer.
+    let dmode = DataMode::Other;
     // A widget may DECLARE its mode on the config's DETAIL tab. It can only ever
     // make the frame louder, never calmer: the border is the signal that real
     // money is at risk, and a label typed into a config must not be able to
@@ -458,37 +440,18 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         inner,
         id: *id,
     });
-    // Hand the widget its content area (so a scroller can window), then view.
-    if let Some(w) = cx.store.get_mut(id) {
-        w.on_area(inner.width, inner.height);
-    }
-    match cx.store.get(id) {
-        Some(w) => {
-            let m = w.meta();
-            if inner.width < m.min_w || inner.height < m.min_h {
-                f.render_widget(Paragraph::new("▢").style(theme.muted()), inner);
-            } else {
-                let top = cx
-                    .scroll
-                    .and_then(|m| m.get(id))
-                    .copied()
-                    .unwrap_or(0);
-                let started = std::time::Instant::now();
-                let rows = w.view(snap);
-                if let Some(p) = cx.perf.as_deref_mut() {
-                    p.widget(&widget.kind, started.elapsed());
-                }
-                render_rows(f, inner, &rows, &theme, top, on_focus);
-            }
-        }
-        None => f.render_widget(
-            Paragraph::new(Line::styled(
-                format!("unknown widget: {}", widget.kind),
-                theme.status(Severity::Warn),
-            )),
-            inner,
-        ),
-    }
+    // THE PANE HAS NO CONTENT YET.
+    //
+    // The widget layer that filled this was deleted rather than migrated (see
+    // `docs/planning/console-plugins.md`): a pane will be a subscription to a
+    // topic plus a view over the materialised table, and neither exists. Until
+    // then a leaf draws its frame and says what it is bound to, which is more
+    // than the blank box the operator would otherwise be looking at.
+    let body = Paragraph::new(Line::styled(
+        format!("{} — no data layer", widget.kind),
+        theme.muted(),
+    ));
+    f.render_widget(body, inner);
 }
 
 /// Map a semantic cell tone to a concrete style.

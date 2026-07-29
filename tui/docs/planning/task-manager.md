@@ -1,9 +1,23 @@
 # A task and service manager for the console
 
+**Status: design, and still live.** Nothing here is built.
+`docs/planning/console-plugins.md` assumes this document's process supervision,
+its DAG and its JSONL framing rather than restating them, and adds the fourth
+participant it does not cover — the data model on the wire, the registry, and
+the config UI generated from a node's own manifest. Read them together; where
+they overlap, the split is:
+
+| This document owns | `console-plugins.md` owns |
+|---|---|
+| spawning, pipes, backoff, cancellation, the state machine | what travels through those pipes |
+| the DAG: `After` ordering and `Pipe` streaming | topics, retained series, the projection to rows |
+| groups, parallelism, stash/enqueue, log capture | the manifest, the registry, the generated form |
+| `services/<name>.toml` — how a node is declared to the console | the node's own schema — what it declares about itself |
+
 A subsystem that runs **scripts and long-lived services**, in any language,
 wired to each other and to the console by events. Tasks read events on stdin and
 write events on stdout; the manager fans them out, fans them in, and chains them
-into a DAG. It has its own widget, and a task can register commands and row
+into a DAG. It has its own view, and a task can register commands and row
 actions of its own.
 
 Written to be built incrementally — every step below leaves the crate green.
@@ -22,7 +36,7 @@ need:
 | Tasks are shell commands, queued and run to completion | Tasks are that AND long-lived services that stream |
 | Dependencies are ordering (`--after`) | Ordering **and** streaming — stdout of one is stdin of the next |
 | Output is captured to a log file and read back | Output is **events**, framed and put on the bus as they arrive |
-| Its own CLI is the interface | A widget, plus commands the tasks themselves register |
+| Its own CLI is the interface | A pane in the console, plus commands the tasks themselves register |
 
 So: take the **design**, not the process architecture. Specifically worth
 lifting, in descending order of value:
@@ -46,43 +60,59 @@ lifting, in descending order of value:
 > we do vendor code, it needs an entry in a `THIRD-PARTY` file and the licence
 > text carried with it.
 
-## What the console already has
+## What the console has, and what it had
 
-Most of the hard parts exist. This is the strongest argument for building here
-rather than importing a daemon.
+Most of the hard parts either exist or have been designed once already. This is
+the strongest argument for building here rather than importing a daemon.
 
-- **`console::source::Supervisor`** — spawn, drain, back off, stop, report.
-  It already owns a state machine (`Starting / Running / Lagging / Retrying /
-  Failed / Stopped`), consecutive-failure counting that resets on success,
-  exponential backoff with a cap, cancellation via a `watch` channel, and a
-  bounded sink that counts drops rather than blocking. Its own header states the
-  rule the task manager needs verbatim: *"the supervisor stays a mirror — it
-  drains events and updates rows and state, it never awaits."*
+**Still in the tree:**
+
 - **`console::middleware`** — a `Stack` folded over every published action
   event, where a layer may observe or swallow. This is the fan-out seam,
   already built and already carrying one layer (the JSONL `FileSink`).
-- **`console::action`** — row actions merged from `actions.toml` and a widget's
+- **`console::action`** — row actions merged from `actions.toml` and a pane's
   own config, each emitting a named event. This is where a task's custom actions
   plug in with no new mechanism.
 - **`console::table::Table`** — one cell per column, unique row keys, enforced by
   constructors. A task's event stream becomes rows through the same type every
-  source uses.
+  producer uses.
+- **`console::grid::Grid`** — cursor, filters, highlights, alerts, search,
+  column order, windowing. The `tasks` view below inherits all of it by handing
+  the grid a `Table`.
 - **`console::command`** — a static table with descriptions in `commands.toml`.
   A task's custom commands register here.
+- **`console::activity`** — a per-producer ring of timestamped lines. It exists
+  because a single `state` value overwrites its own history, which is precisely
+  the problem a restarting service creates.
 
-**The task manager is a generalisation of the source supervisor**: from "a
-driver that produces rows" to "a process that produces events". That framing is
-the plan's spine, and it is why this is weeks of work rather than months.
+**Deleted, and worth reading in the history rather than rewriting from
+scratch** (`docs/architecture.md` §3): `console::source::Supervisor` owned the
+state machine this plan adapts — `Starting / Running / Lagging / Retrying /
+Failed / Stopped`, consecutive-failure counting that resets on success,
+exponential backoff with a cap, cancellation via a `watch` channel, and a bounded
+sink that counts drops rather than blocking. Its header stated the rule this
+manager needs verbatim: *"the supervisor stays a mirror — it drains events and
+updates rows and state, it never awaits."* The code went with the data layer it
+belonged to; the design is still the right one, and `console-plugins.md` §7 lists
+that state machine and its backoff among the things to keep unchanged.
+
+**The task manager is a generalisation of that supervisor**: from "a driver that
+produces rows" to "a process that produces events". That framing is the plan's
+spine, and it is why this is weeks of work rather than months.
 
 ## The invariants any design must keep
 
-1. **Zero dependency on `quant`.** The console's whole point. A task manager
-   that reached into the engine would break the property that lets the mock
-   stand in for it.
-2. **No task reaches the money path.** The plugin framework's ceiling applies
-   unchanged: a task may notify, compute, and reshape its own view. It may not
-   place an order, arm a broker, or mint a reserved type. A task that wants to
-   is refused at the gate, loudly, not silently ignored.
+1. **Zero dependency on `quant`.** The console's whole point, and a Cargo fact
+   rather than a review promise: 185 dependencies against the engine's 604, and
+   none of DataFusion, Arrow, Parquet or SurrealDB. A task manager that reached
+   into the engine would put all of it back, and would let a screen-drawing
+   routine open the catalogue.
+2. **No task reaches the money path.** The ceiling is unchanged and is now stated
+   in `console-plugins.md` §12: a task may notify, compute, and reshape its own
+   view. It may not place an order, arm a broker, or mint a reserved type. A task
+   that wants to is refused at the gate, loudly, not silently ignored — and under
+   that document the refusal is an enforcement point on the bus rather than a
+   promise in a document.
 3. **The manager never awaits on the render thread.** Same rule as the
    supervisor. It drains and mirrors; the work happens in spawned tasks.
 4. **Failure is loud.** A task that will not start, a DAG that will not resolve,
@@ -160,6 +190,14 @@ writes JSONL, and a partial line at the tail of a killed process costs one
 record rather than the file. It is also the format every language can emit in
 three lines and parse in one.
 
+**`console-plugins.md` §3 refines this envelope and is the authority on it.**
+Three additions, all of which this document's rules survive unchanged: the first
+line a node writes is its **schema** and may be re-sent at any time; every
+**inbound** line carries an `id`, so an error can be attached to the pane and the
+field that caused it rather than floating in a log; and `schema`, `error` and
+`log` are reserved names a node may emit but may not redefine. `at` folds into
+the point's `time`.
+
 Rules, each with a reason:
 
 - **stdout is events. stderr is diagnostics.** A task that logs to stdout
@@ -168,42 +206,49 @@ Rules, each with a reason:
   for task authors.
 - **A line that is not JSON is not fatal.** It is counted, the first few are
   reported, and the task keeps running. A script that prints a banner on start
-  should not take down a pipeline. The count is visible in the widget, because
-  a silently-discarded majority is how "it works" and "it does nothing" look
-  the same.
+  should not take down a pipeline. The count is visible in the `tasks` view,
+  because a silently-discarded majority is how "it works" and "it does nothing"
+  look the same.
 - **Unknown fields are preserved.** A task in the middle of a pipe must be able
   to pass through what it does not understand.
 - **Backpressure is real.** The manager writes to a task's stdin through a
   bounded channel. When it fills, the *producer* is slowed, not dropped —
-  unlike the data-source sink, which drops and counts, because there the newest
-  rows matter most and here every event may be work.
+  unlike the bus's subscriber queues, which drop and count, because there the
+  newest rows matter most and here every event may be work.
 
 ## How it joins the bus
 
 The console's event seam already exists and this attaches at both ends:
 
 ```
-  plugins / widgets ──▶ action event ──▶ middleware::Stack
-                                              │
-                                    ┌─────────┴──────────┐
-                                    ▼                    ▼
-                              FileSink (today)     TaskManager  ── fan-OUT
-                                                         │
-                                                   [ stdin ] tasks
-                                                         │
-                                                   [ stdout ]
-                                                         │
-                              Snapshot ◀── fan-IN ───────┘
+  panes / views ──▶ action event ──▶ middleware::Stack
+                                          │
+                                ┌─────────┴──────────┐
+                                ▼                    ▼
+                          FileSink (today)     TaskManager  ── fan-OUT
+                                                     │
+                                               [ stdin ] tasks
+                                                     │
+                                               [ stdout ]
+                                                     │
+                            the bus ◀── fan-IN ──────┘
 ```
 
 - **Fan-out** is a `Middleware` layer. It observes every published action event
   and routes it to the tasks that subscribed to that event name. It does not
-  swallow: a task consuming an event must not stop a widget seeing it.
-- **Fan-in** is a `DataSource`-shaped service. Events arriving from tasks are
-  published into the `Snapshot` under `/tasks/<name>` — so any widget reads a
-  task's output exactly the way it reads a data source's, through `Table`.
+  swallow: a task consuming an event must not stop a pane seeing it.
+- **Fan-in** publishes what arrives on a task's stdout onto the bus, under the
+  topic `<node>.<measurement>` — so a pane reads a task's output exactly the way
+  it reads anything else's, through `Table`.
 
-The pleasing part: **no new bus.** Both directions use mechanisms that shipped.
+The fan-in half used to say "a `DataSource`-shaped service publishing into the
+`Snapshot` under `/tasks/<name>`". Both of those types have been deleted, and
+having two ingress paths at all was one of the three reasons for the deletion.
+`console-plugins.md` §2–§4 owns the replacement; **this document should not
+describe a second one.**
+
+The pleasing part is still true in the direction that matters: the fan-OUT half
+needs **no new mechanism.** `middleware::Stack` and `action::merge` both shipped.
 
 ## Registration: commands and actions
 
@@ -220,10 +265,14 @@ Both are refused with a message if the name collides or the task is not running,
 and both disappear when the task is unloaded. A command that outlives its task
 is a key that does nothing.
 
-## The widget
+## The view
 
-`tasks` — a grid, so it inherits the whole contract for free (search, filters,
-highlights, alerts, row actions, the config editor).
+`tasks` — a grid, so it inherits the whole contract for free: search, filters,
+highlights, alerts, row actions, and whatever config surface the panes have.
+(It used to say "the config editor"; that editor was hand-written per feature and
+has been deleted. Its replacement is generated from a manifest —
+`console-plugins.md` §5 — which this view gets for free on the same terms as
+everything else.)
 
 | Column | |
 |---|---|
@@ -237,7 +286,7 @@ highlights, alerts, row actions, the config editor).
 
 Row actions: start, stop, restart, pause, stash, enqueue, kill, follow-log. All
 of them go through the action seam, so they are the same mechanism a task's own
-custom actions use — the widget gets no privileged path.
+custom actions use — the view gets no privileged path.
 
 A second view, `task-log`, follows one task's stdout/stderr as rows.
 
@@ -251,7 +300,14 @@ shared list creates the moment two things write it.
 
 The name is the FILE STEM, not a field. `services/ingest.toml` is `ingest`.
 Duplicate names are impossible because filenames are, and a service cannot be
-renamed in a way that leaves its file disagreeing with its identity.
+renamed in a way that leaves its file disagreeing with its identity. That stem is
+also the node's **identity** in the registry — see `console-plugins.md` §5, where
+the split between identity, incarnation and manifest is what stops a service on
+its fourth retry appearing four times.
+
+`services/` in this repository is the reference shape: `gen.toml` and `news.toml`
+sit beside the scripts they declare, with `services/README.md` documenting the
+stdio contract those scripts hold to.
 
 ```toml
 # <config>/services/ingest.toml
@@ -282,13 +338,18 @@ single list, a parse error is "tasks.toml line 40"; with a directory it is
 "services/ingest.toml", which is the thing to open.
 
 An empty or absent directory means no services, which is the default and needs
-no template. `config::ensure` seeds one commented-out `services/example.toml` so
-there is a file to copy rather than a shape to infer from documentation.
+no template. `config::ensure` seeds nothing here today and should not until the
+manager exists: a config file describing a subsystem that is not there is worse
+than no file, because an operator will fill it in and wonder why nothing happens.
+That is the same reasoning that stopped `sources.toml` being seeded as an empty
+list when its data layer was deleted. When the manager lands, one commented-out
+`services/example.toml` is worth seeding so there is a file to copy rather than a
+shape to infer from documentation.
 
 ### Custom actions go in on stdin
 
 An action declared in a service's file is the **same mechanism** as
-`actions.toml` and a widget's own `actions` key — merged by id, offered on the
+`actions.toml` and a pane's own `actions` key — merged by id, offered on the
 `Enter` menu, emitting a named event. What is new is where the event goes: for a
 service-declared action, the console writes it to **that service's stdin** as a
 JSONL line, rather than only publishing it.
@@ -300,7 +361,7 @@ JSONL line, rather than only publishing it.
 So a script declares what it can do, the console offers it on the rows it names,
 and choosing it arrives on the script's stdin in the format it already reads.
 Nothing else in the chain is new: `action::merge` does the merging,
-`middleware::Stack` does the routing, and the widget shows it because every grid
+`middleware::Stack` does the routing, and the pane shows it because every grid
 already shows the merged action list.
 
 Two rules this needs:
@@ -322,9 +383,11 @@ Each step ships something usable and leaves the suite green.
    `sh -c`. This is where pueue's state machine gets adapted.
 2. **JSONL framing.** stdout → `Event`, with the not-JSON counting rule and its
    test. Now a task can *produce*.
-3. **Fan-in.** Publish into `Snapshot` under `/tasks/<name>`; add the `tasks`
-   widget as a plain grid. Visible progress, and the widget is the debugging
-   surface for everything after.
+3. **Fan-in.** Publish onto the bus under the task's own topic; add the `tasks`
+   view as a plain grid. Visible progress, and that view is the debugging surface
+   for everything after. This step depends on `console-plugins.md` steps 1–2 (the
+   point model and the bus) existing first — it used to publish into a `Snapshot`
+   that has since been deleted.
 4. **Fan-out.** The `Middleware` layer routing action events to stdin. Now a
    task can *consume*, and round-trip is testable end to end.
 5. **Groups and parallelism.** The lane limit, queue, stash/enqueue.
@@ -332,21 +395,21 @@ Each step ships something usable and leaves the suite green.
 7. **`Pipe` edges.** Streaming, fan-out/fan-in of pipes, backpressure.
 8. **Registration.** Custom commands, then custom row actions — the actions
    declared in each service's own file, delivered to that service's stdin.
-9. **`task-log` widget** and log-to-disk with rotation.
+9. **`task-log` view** and log-to-disk with rotation.
 
 Steps 1–4 are the useful minimum: a script in any language that reacts to console
 events and whose output is a grid.
 
 ## Where the code lives
 
-**Recommendation: a new crate, `quant-tasks`, with the widget in `tui/`.**
+**Recommendation: a new crate, `quant-tasks`, with the view in `tui/`.**
 
 The core — process supervision, framing, the DAG — has no business knowing about
-ratatui, and the engine may want it later. The console depends on it; the widget
-and config live in `tui/` where every other widget does. This keeps `tui`'s
-dependency count honest (its 219-vs-594 advantage over `quant` is a stated
-property worth protecting) since the new crate needs only `tokio` and `serde`,
-both already present.
+ratatui, and the engine may want it later. The console depends on it; the view
+and its config live in `tui/` where the drawing does. This keeps `tui`'s
+dependency count honest (185 against the engine's 604 is a stated property worth
+protecting) since the new crate needs only `tokio` and `serde`, both already
+present.
 
 The alternative — a module inside `tui/console/` — is less work now and harder
 to reuse later. Worth taking only if we are confident the engine will never want
@@ -364,7 +427,8 @@ it.
 - **Not a cron.** Time-triggered runs are an obvious follow-on, deliberately out
   of scope until the event-triggered path is solid.
 - **No dynamic loading.** Tasks are processes, not `dlopen`. This is the same
-  boundary the plugin framework draws, for the same reason.
+  boundary `console-plugins.md` §12 draws — no dynamic linking, no WASM, no ABI —
+  for the same reason.
 
 ## Open questions
 
@@ -377,7 +441,12 @@ it.
    or refuse to exit with tasks running (annoying). pueue's answer is a daemon,
    which we have ruled out. I would start with "kill, after saying so" and
    revisit.
-4. **Event schema.** `{event, at, source, data}` is a guess. If the engine's
-   dataflow events already have a shape, this should match it rather than invent
-   a second one — that is exactly the "one truth in two places" shape this
-   codebase keeps paying for.
+4. ~~**Event schema.**~~ **Answered.** `{event, at, source, data}` was a guess,
+   and the guess said it should match the engine's rather than invent a second
+   one. `console-plugins.md` §4 does exactly that: every `data` payload is an
+   InfluxDB-shaped point — measurement, tags, fields, time — because the kernel
+   already orchestrates plugins over one InfluxDB Event. The `at` field folds
+   into the point's `time`. Two consequences land back here: a task's rows get
+   their identity from the series key rather than from something invented, and
+   `decimal` is carried as a string with a declared scale so a price is never an
+   f64. The open half is now `console-plugins.md`'s own question 3.

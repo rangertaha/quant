@@ -125,15 +125,16 @@ pub fn all(config_dir: &Path) -> Vec<File> {
             stem: "theme",
             template: true,
         },
-        // Not a template: it ships the built-in sources as REAL entries, so
-        // there is something to pick on the SOURCE tab of a fresh install.
-        File {
-            path: super::sources::path(config_dir),
-            default: super::sources::default_file(),
-            stem: "sources",
-            template: false,
-        },
-        // Nor this one — it is asserted elsewhere to bind nothing, which is a
+        // `sources.toml` is gone with the driver-per-kind data layer. Its
+        // replacement is a DIRECTORY — one file per node, named for it — so
+        // that adding, copying and deleting one is a file operation and "which
+        // nodes do I have" is an `ls`. See docs/planning/console-plugins.md.
+        //
+        // Not seeded as an empty list in the meantime: a config file that
+        // describes a subsystem which does not exist is worse than no file,
+        // because an operator will fill it in and wonder why nothing happens.
+        //
+        // Not a template — it is asserted elsewhere to bind nothing, which is a
         // stronger statement than being commented out.
         File {
             path: super::trie::path(config_dir),

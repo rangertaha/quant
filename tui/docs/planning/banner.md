@@ -1,5 +1,12 @@
 # The banner — an app-level interruption
 
+**Status: design.** Nothing here is built. Everything it leans on still exists —
+`Owner`/`overlay_active`/`overlay_layers`, `chrome::Progress`, `chrome::Status`'s
+`say`/`note` arbitration, `middleware::Stack`, `theme::Severity` — with **one
+exception, called out at §How a component raises one**: the `Request` effect
+channel it was written against went with the widget layer, so step 1 has to name
+its replacement before it can start.
+
 A full-width surface any component can raise: a countdown that fires an event, a
 progress bar over a blocking operation, or a message important enough to
 interrupt. It may take the keyboard or leave it alone, and that choice is the
@@ -122,9 +129,10 @@ pub enum Ended {
 ```
 
 `on_end` names an action event, published through the seam that already exists —
-`middleware::Stack` then `/console/actions` — so "start a countdown and send an
-event when it is up" needs no new plumbing, and a task or plugin can subscribe to
-it the same way it subscribes to anything else.
+`middleware::Stack`, whose one shipped layer appends it to `console/actions.jsonl`
+— so "start a countdown and send an event when it is up" needs no new plumbing,
+and a node can subscribe to it the same way it subscribes to anything else, once
+the fan-out layer of `task-manager.md` exists to deliver it.
 
 **`Body::Progress` reuses `chrome::Progress`.** The status bar already draws a
 bar, with an indeterminate case, a `+N` for other reporters, and a phase for
@@ -156,8 +164,18 @@ why this feature is small.
 
 ## How a component raises one
 
-Through `Request`, the existing effect channel — a widget, plugin or task returns
-one and the app applies it. No component reaches into `App`:
+Through the effect channel: a component *returns* a value describing what should
+happen and the app applies it. No component reaches into `App`, because a
+component that can mutate the App is one whose effects cannot be tested without
+running them.
+
+**Which channel that is, is currently open.** This section was written against
+`Request`, the widget effect enum, and that went with the widget layer
+(`docs/architecture.md` §3). Two candidates, and they are the same idea at two
+scales: `Cmd` from `architecture-elm.md` §Cmd — effects as data, returned by
+`update` — or the `Vec<Event>` that `console-plugins.md` §6's `View::on_key`
+returns. **Settle this before step 1**, because every variant below is a payload
+on whichever it is; the payload itself does not change:
 
 ```rust
 Request::Banner {
@@ -193,9 +211,9 @@ the point.
 
 ## The ceiling for plugins
 
-Per the plugin framework's rule — *a plugin may notify and may reshape its own
-view; it may not place an order, arm a broker, or mint a reserved type* — a
-plugin-raised banner:
+Per the rule now stated in `console-plugins.md` §12 — *a node may notify, compute
+and reshape its own view; it may not place an order, arm a broker or mint a
+reserved type* — a plugin-raised banner:
 
 - **may not exceed** the lock ceiling, and a request for a longer one is clamped
   and reported;
@@ -206,8 +224,10 @@ plugin-raised banner:
 
 ## Configuration
 
-`<config>/console/banner.toml`, seeded commented out like every other file in
-`config::all`:
+`<config>/console/banner.toml`, one more entry in `config::all` and nothing else,
+seeded entirely commented out like the other overlay files there — an active line
+PINS the value, so a later change to a built-in default would never reach an
+operator who had started the console once:
 
 ```toml
 # [banner]
@@ -231,7 +251,10 @@ must be honoured — including for the console's own banners.
    `Expired` reporting land here.
 4. **`Body::Progress`**, borrowing `chrome::Progress`.
 5. **`Lock::While` + owner liveness.** The hardest one, last: it needs "is the
-   raiser still alive", which means the health board.
+   raiser still alive", which means the health board — the App still holds the
+   `Health` map that feeds it, but the pane that drew it went with the widget
+   layer, and a node's liveness is `console-plugins.md` §5's three signals
+   (observed, declared, probed) folding into one `Health`.
 6. **The queue and its arbitration.**
 7. **The plugin ceiling and `banner.toml`.**
 

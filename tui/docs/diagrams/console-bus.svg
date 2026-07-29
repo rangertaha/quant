@@ -1,0 +1,240 @@
+<!--
+  console-bus.svg — the overall shape of the console plugin bus.
+
+  Shows: nodes (services and tasks, each an OS process with stdin/stdout/stderr),
+  the bus with its per-topic retained series and materialised Tables, the
+  middleware stack, and the panes that subscribe. Every arrow is labelled with
+  what flows on it: schema + points out of a node, commands + events into it.
+
+  Illustrates: docs/planning/console-plugins.md
+    §2 The model · §3 The wire · §6 What a widget becomes · §9 Performance
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so
+  it never depends on the host page colour. All fills are light pastels with dark
+  strokes and dark text, which stays legible whether the page around it is white
+  or black. No external references, no fonts, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 700" width="100%" role="img"
+     aria-label="The console bus: nodes publish schema and points, panes subscribe to materialised tables">
+  <title>Console bus — nodes, topics, middleware, panes</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .sub    { fill:#eaf7f0; stroke:#1a7a52; stroke-width:1; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1100" height="700"/>
+  <rect class="frame" x="0.5" y="0.5" width="1099" height="699"/>
+
+  <text class="t-title" x="28" y="30">Console bus — nodes, topics, middleware, panes</text>
+  <text class="t-sub"   x="28" y="48">console-plugins.md  §2 The model · §3 The wire · §6 What a widget becomes · §9 Performance</text>
+
+  <!-- ============ nodes column ============ -->
+  <text class="t-sect" x="24" y="100">NODES — one type, one termination policy</text>
+
+  <rect class="node" x="24" y="112" width="210" height="100" rx="6"/>
+  <text class="t-box"   x="34" y="132">gen  ·  SERVICE</text>
+  <text class="t-mono"  x="34" y="148">argv: [python3, gen.py]</text>
+  <text class="t-mono8" x="34" y="163">stdout ▶ schema · points · error</text>
+  <text class="t-mono8" x="34" y="177">stdin ◀ config.set · action · ping</text>
+  <text class="t-note"  x="34" y="196">exit ⇒ FAULT: retried with backoff</text>
+
+  <rect class="node" x="24" y="232" width="210" height="100" rx="6"/>
+  <text class="t-box"   x="34" y="252">news  ·  SERVICE</text>
+  <text class="t-mono"  x="34" y="268">argv: [python3, news.py]</text>
+  <text class="t-mono8" x="34" y="283">stdout ▶ schema · points · error</text>
+  <text class="t-mono8" x="34" y="297">stderr ▶ diagnostics, never points</text>
+  <text class="t-note"  x="34" y="316">exit ⇒ FAULT: retried with backoff</text>
+
+  <rect class="node" x="24" y="352" width="210" height="100" rx="6"/>
+  <text class="t-box"   x="34" y="372">backfill  ·  TASK</text>
+  <text class="t-mono"  x="34" y="388">argv: [backfill.py, --day]</text>
+  <text class="t-mono8" x="34" y="403">stdout ▶ schema · points · error</text>
+  <text class="t-mono8" x="34" y="417">stdin ◀ config.set · action · ping</text>
+  <text class="t-note"  x="34" y="436">exit 0 ⇒ RESULT: rows kept, not live</text>
+
+  <!-- node A wires -->
+  <path class="edge" d="M236,140 H386"/>
+  <text class="t-edge mid" x="311" y="134">schema + points</text>
+  <path class="edge" d="M386,184 H238"/>
+  <text class="t-edge mid" x="311" y="178">commands + events</text>
+
+  <!-- node B wires -->
+  <path class="edge" d="M236,260 H386"/>
+  <text class="t-edge mid" x="311" y="254">schema + points</text>
+  <path class="edge" d="M386,304 H238"/>
+  <text class="t-edge mid" x="311" y="298">commands + events</text>
+
+  <!-- node C wires -->
+  <path class="edge" d="M236,380 H386"/>
+  <text class="t-edge mid" x="311" y="374">schema + points</text>
+  <path class="edge" d="M386,424 H238"/>
+  <text class="t-edge mid" x="311" y="418">commands + events</text>
+
+  <!-- many panes, one node -->
+  <rect class="note" x="24" y="470" width="340" height="116" rx="4"/>
+  <text class="t-box"  x="34" y="490">MANY PANES, ONE NODE</text>
+  <text class="t-note" x="34" y="508">One process, one subscription, one materialised Table,</text>
+  <text class="t-note" x="34" y="521">N views over it. The node is not duplicated and</text>
+  <text class="t-note" x="34" y="534">neither is its work.</text>
+  <text class="t-note" x="34" y="552">stdout is JSONL, one object per line, flushed; every</text>
+  <text class="t-note" x="34" y="565">inbound line carries an id. A line that is not JSON is</text>
+  <text class="t-note" x="34" y="578">counted, never fatal, never silently discarded.</text>
+
+  <!-- ============ the bus ============ -->
+  <rect class="bus" x="390" y="96" width="350" height="402" rx="8"/>
+  <text class="t-box"  x="400" y="120">BUS  ·  topic = &lt;node&gt;.&lt;measurement&gt;</text>
+
+  <rect class="err" x="402" y="130" width="326" height="34" rx="4"/>
+  <text class="t-mono8 t-red" x="410" y="145">publish guard: schema · error · log reserved</text>
+  <text class="t-note  t-red" x="410" y="158">money-path namespace refused at publish, names the emitter</text>
+
+  <!-- topic lane 1 -->
+  <rect class="data" x="402" y="174" width="326" height="96" rx="4"/>
+  <text class="t-box" x="410" y="190">topic  gen.quote</text>
+  <rect class="sub" x="410" y="196" width="150" height="66" rx="3"/>
+  <text class="t-note"  x="418" y="211" font-weight="bold">retained series</text>
+  <text class="t-mono8" x="418" y="225">last point per key</text>
+  <text class="t-mono8" x="418" y="238">series_max 2 000</text>
+  <text class="t-note"  x="418" y="253">serves late subscribers</text>
+  <rect class="sub" x="570" y="196" width="150" height="66" rx="3"/>
+  <text class="t-note"  x="578" y="211" font-weight="bold">materialised Table</text>
+  <text class="t-mono8" x="578" y="225">one per topic</text>
+  <text class="t-mono8" x="578" y="238">version: 47</text>
+  <text class="t-note"  x="578" y="253">panes re-project on ▲</text>
+
+  <!-- topic lane 2 -->
+  <rect class="data" x="402" y="280" width="326" height="96" rx="4"/>
+  <text class="t-box" x="410" y="296">topic  news.article</text>
+  <rect class="sub" x="410" y="302" width="150" height="66" rx="3"/>
+  <text class="t-note"  x="418" y="317" font-weight="bold">retained window</text>
+  <text class="t-mono8" x="418" y="331">retain: window</text>
+  <text class="t-mono8" x="418" y="344">5 000 points</text>
+  <text class="t-note"  x="418" y="359">overridable per pane</text>
+  <rect class="sub" x="570" y="302" width="150" height="66" rx="3"/>
+  <text class="t-note"  x="578" y="317" font-weight="bold">materialised Table</text>
+  <text class="t-mono8" x="578" y="331">json field: body</text>
+  <text class="t-mono8" x="578" y="344">version: 12</text>
+  <text class="t-note"  x="578" y="359">text / detail views</text>
+
+  <!-- host lane -->
+  <rect class="mw" x="402" y="386" width="326" height="62" rx="4"/>
+  <text class="t-box"  x="410" y="402">console.perf · console.health</text>
+  <text class="t-note" x="410" y="418">published by the host itself — open question 1: is the host a</text>
+  <text class="t-note" x="410" y="431">bus participant that is NOT a supervised node, or does it</text>
+  <text class="t-note" x="410" y="444">round-trip through a pipe and read one frame stale?</text>
+
+  <text class="t-note" x="402" y="466">The bus accepts points and updates state. It NEVER triggers a redraw:</text>
+  <text class="t-note" x="402" y="479">the run loop drains on its own cadence and draws at most one frame,</text>
+  <text class="t-note" x="402" y="492">so a 5 000 pt/s feed costs parsing, not tile-tree walks.</text>
+
+  <!-- ============ panes ============ -->
+  <text class="t-sect" x="850" y="100">PANES — a subscription and a view</text>
+
+  <rect class="pane" x="850" y="112" width="225" height="112" rx="6"/>
+  <text class="t-box"   x="860" y="132">pane #1  ·  view: grid</text>
+  <text class="t-mono8" x="860" y="148">topic: gen.quote</text>
+  <text class="t-mono8" x="860" y="161">fields: symbol venue last bid</text>
+  <text class="t-mono8" x="860" y="174">filter: venue = XCME</text>
+  <text class="t-mono8" x="860" y="187">cursor: series key</text>
+  <text class="t-note"  x="860" y="205">bound by NAME, not pid or index</text>
+
+  <rect class="pane" x="850" y="244" width="225" height="112" rx="6"/>
+  <text class="t-box"   x="860" y="264">pane #2  ·  view: bars</text>
+  <text class="t-mono8" x="860" y="280">topic: gen.quote</text>
+  <text class="t-mono8" x="860" y="293">field: last (numeric + time)</text>
+  <text class="t-mono8" x="860" y="306">reading: window</text>
+  <text class="t-note"  x="860" y="324">same topic as pane #1 — the node</text>
+  <text class="t-note"  x="860" y="337">is not started a second time</text>
+
+  <rect class="pane" x="850" y="376" width="225" height="112" rx="6"/>
+  <text class="t-box"   x="860" y="396">pane #3  ·  view: gauge</text>
+  <text class="t-mono8" x="860" y="412">topic: gen.quote</text>
+  <text class="t-mono8" x="860" y="425">filter: symbol = BTC-USD</text>
+  <text class="t-note"  x="860" y="443">offered only because the schema</text>
+  <text class="t-note"  x="860" y="456">has exactly one numeric field:</text>
+  <text class="t-note"  x="860" y="469">which views are on offer is derived</text>
+
+  <path class="edge" d="M742,168 H846"/>
+  <text class="t-edge mid" x="794" y="162">Table + version</text>
+  <path class="edge" d="M742,300 H846"/>
+  <text class="t-edge mid" x="794" y="294">the same Table</text>
+  <path class="edge" d="M742,432 H846"/>
+  <text class="t-edge mid" x="794" y="426">no second projection</text>
+
+  <!-- pane events down into the middleware, then up into the bus -->
+  <path class="edge" d="M962,490 V526"/>
+  <text class="t-edge end" x="954" y="512">events (on_key), carrying a hop count</text>
+  <path class="edge" d="M470,528 V500"/>
+  <text class="t-edge" x="476" y="516">published after the stack</text>
+
+  <!-- ============ middleware ============ -->
+  <rect class="mw" x="390" y="530" width="685" height="58" rx="6"/>
+  <text class="t-box"  x="400" y="550">middleware::Stack  —  observe · swallow · audit</text>
+  <text class="t-note" x="400" y="566">Every published action event folds through the stack; a layer may observe it or swallow it. This is the existing fan-out and audit seam</text>
+  <text class="t-note" x="400" y="579">(the JSONL FileSink is one layer) and it is kept unchanged. An event carries a hop count: dropped past the limit, logged once.</text>
+
+  <!-- ============ legend ============ -->
+  <text class="t-sect" x="28" y="614">LEGEND — the same colours, box style and arrowhead are used in all four diagrams</text>
+
+  <rect class="node" x="30"  y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="638">node (a process)</text>
+  <rect class="bus"  x="140" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="160" y="638">bus / host</text>
+  <rect class="data" x="225" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="245" y="638">point · series · Table</text>
+  <rect class="pane" x="364" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="384" y="638">pane + view</text>
+  <rect class="mw"   x="454" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="474" y="638">middleware / host</text>
+  <rect class="reg"  x="576" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="596" y="638">registry · manifest · form</text>
+  <rect class="disk" x="726" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="746" y="638">on-disk cache / layout file</text>
+  <rect class="err"  x="878" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="898" y="638">error / refusal path</text>
+  <rect class="note" x="1000" y="628" width="14" height="12" rx="2"/>
+  <text class="t-note" x="1020" y="638">note</text>
+
+  <text class="t-note" x="28" y="662">Solid arrow = something flows (a line on a pipe, an event, a row). Dashed arrow = a read or a derived relation. Dashed outline = state on disk.</text>
+  <text class="t-note" x="28" y="676">A node is an OS process in any language: the contract is a process, two pipes and a line format. Nothing links, nothing is compiled in.</text>
+</svg>

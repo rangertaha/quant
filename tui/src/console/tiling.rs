@@ -1,7 +1,11 @@
-//! The tiling console app (build stage 3d) — owns the Tile tree and turns key
-//! events into tree mutations, then renders. Pure logic here (dispatch +
-//! render); the async fetch layer and the live event loop wrap it in a later
-//! step. The current `quant console` is unchanged until the final cutover.
+//! The tiling console app — owns the Tile tree, turns key and mouse events into
+//! tree mutations, and renders.
+//!
+//! **It has no data layer.** The one it had (route polling into a `Snapshot`,
+//! per-kind widgets, a hand-written config editor) was deleted rather than
+//! migrated; see `docs/planning/console-plugins.md` for what replaces it. What
+//! is here is the window manager: workspaces, splits, tabs, floats, focus, the
+//! key trie, the command line and the overlays.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,15 +16,12 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::complete::{Completion, Sources};
-use super::data::Client;
-use super::fetch::Fetcher;
+use super::complete::Completion;
 use super::persist;
 use super::render::render_tree;
 use super::theme::{Severity, Theme};
 use super::tile::{Dir, SplitLayout, Tile, WidgetSpec};
 use super::trie::{Chord, Keymap, Pending, Resolve};
-use super::widget::{self, Snapshot};
 use crate::client::Result;
 
 /// The layout file: `<config>/console/tree.json`.
@@ -40,40 +41,42 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
     }
 }
 
-/// Put a config file's problems where the operator will actually find them.
+
+
+/// The layout a fresh profile opens with — a sample workspace so a new console
+/// (or `--profile <new>`) has something to look at and test against instead of a
+/// blank screen. Three workspaces of built-in monitors.
 ///
-/// The status line is ONE slot, overwritten several times between load and the
-/// first draw — the seeded-config message, the layout note, the read-only
-/// warning — so a problem written only there is invisible. The health board
-/// keeps it, and the status line gets the first one with a count, which is what
-/// tells "one typo" from "this file is wrong throughout".
+/// UNNAMED, because a workspace's name defaults to empty and its title is its
+/// number. Shipping the default with names would have taught every new operator
+/// that workspaces come named and left them wondering where the names went the
+/// first time they made one.
+/// Record a component's health during startup, replacing any earlier answer
+/// for the same name.
 ///
-/// One reporter, so every config loader's problems surface the same way rather
-/// than each choosing.
-/// Record a component's health on the board, REPLACING any earlier entry for
-/// the same name.
-///
-/// An upsert, not a push. The board answers "what is the state of X now", and a
-/// component that reports more than once — a middleware layer whose disk comes
-/// and goes, a source that reconnects — used to add a row each time, so the
-/// board grew without bound and showed a stale row above the current one. The
-/// startup reporters each write a distinct name, so for them this is the same
-/// thing; it is the runtime ones that need it.
-fn set_health(app: &mut App, who: &str, health: super::widget::Health) {
+/// `startup_health` rather than the live board because these run BEFORE the
+/// first draw: a config problem written only to the status line is overwritten
+/// by the next one before anybody sees it.
+fn set_health(app: &mut App, who: &str, health: super::row::Health) {
     match app.startup_health.iter_mut().find(|(n, _)| n == who) {
         Some(slot) => slot.1 = health,
         None => app.startup_health.push((who.to_string(), health)),
     }
 }
 
+/// Report a config file's problems on the status line AND the health board.
+///
+/// Both, because they answer different questions. The line is what the operator
+/// sees now; the board is what they can look up later. A problem written only to
+/// the line loses to the next of the several config loads that run before the
+/// first frame, and one written only to the board is silent at the moment it
+/// matters. The count is carried because two mistyped values reported only the
+/// last one.
 fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     let Some(first) = problems.first() else {
         return;
     };
-    // A NOTE, not an answer: nobody pressed a key to get this. Startup runs
-    // seven of these in a row before the first draw, and the point is that the
-    // worst one is what the operator sees while the rest are on the board —
-    // rather than the last one written winning by accident of ordering.
+    // A NOTE, not an answer: nobody pressed a key to get this.
     app.note(
         if problems.len() == 1 {
             first.clone()
@@ -85,7 +88,7 @@ fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     set_health(
         app,
         who,
-        super::widget::Health::Degraded(if problems.len() == 1 {
+        super::row::Health::Degraded(if problems.len() == 1 {
             first.clone()
         } else {
             format!("{} problems: {}", problems.len(), problems.join("; "))
@@ -93,14 +96,6 @@ fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     );
 }
 
-/// The layout a fresh profile opens with — a sample workspace so a new console
-/// (or `--profile <new>`) has something to look at and test against instead of a
-/// blank screen. Three workspaces of built-in monitors.
-///
-/// UNNAMED, because a workspace's name defaults to empty and its title is its
-/// number. Shipping the default with names would have taught every new operator
-/// that workspaces come named and left them wondering where the names went the
-/// first time they made one.
 fn default_layout() -> Tile {
     use SplitLayout::{Cols, Rows, Tabbed};
     Tile::split(
@@ -145,25 +140,6 @@ fn sanitize_profile(name: &str) -> String {
     }
 }
 
-/// Turn a picker choice into a widget spec. `records:<type>` becomes a records
-/// widget configured for that entity type; anything else is a plain kind.
-/// The record options for a reference field: "— none —" plus one entry per
-/// record of `target` currently in the snapshot, `(id, label)`.
-fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
-    let mut opts = vec![(String::new(), "— none —".to_string())];
-    if let Some(entities) = snap
-        .get(&format!("/entity/of/{target}"))
-        .and_then(|v| v.get("entities"))
-        .and_then(|v| v.as_array())
-    {
-        for e in entities {
-            if let Some(id) = e.get("id").and_then(|v| v.as_str()) {
-                opts.push((id.to_string(), widget::entity_label(e)));
-            }
-        }
-    }
-    opts
-}
 
 /// Does the rect contain the cell at `(col, row)`?
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
@@ -215,30 +191,6 @@ const GRACE: Duration = Duration::from_secs(4);
 /// spinner turning forever with nothing able to clear it.
 const CONNECT: &str = "server";
 
-/// What a service should say on the progress surface, if anything.
-///
-/// A service announces itself from spawn until it is either working or beaten.
-/// Starting a source is the one moment the console has nothing to show for it —
-/// no rows yet, no error yet — and an empty grid is exactly what a BROKEN
-/// source looks like too. The spinner is what separates "coming" from "never".
-///
-/// `None` for every state that has ARRIVED somewhere the operator can see: rows
-/// on screen, or a state word and an error on the sources board. Progress
-/// retires there and stops competing for the status bar.
-fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
-    match state {
-        super::source::State::Starting => Some(format!("starting {name}")),
-        // Retrying is still trying, and the attempt number is what makes that
-        // credible rather than possibly-wedged.
-        super::source::State::Retrying { attempt, .. } => {
-            Some(format!("retrying {name} #{attempt}"))
-        }
-        super::source::State::Running
-        | super::source::State::Lagging { .. }
-        | super::source::State::Failed { .. }
-        | super::source::State::Stopped => None,
-    }
-}
 
 /// A float being dragged by its header.
 #[derive(Debug, Clone, Copy)]
@@ -267,29 +219,7 @@ pub(crate) const MAX_WORKSPACES: usize = 9;
 
 pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 
-pub(crate) struct ActionMenu {
-    pub actions: Vec<super::action::Action>,
-    pub sel: usize,
-    /// First visible row — see [`Find::top`].
-    pub top: usize,
-    /// Which widget raised it, carried into the event so a listener can tell
-    /// two panes apart.
-    pub source: String,
-    pub keys: Vec<String>,
-    pub column: Option<String>,
-}
 
-impl super::ui::Windowed for ActionMenu {
-    fn top(&self) -> usize {
-        self.top
-    }
-    fn sel(&self) -> usize {
-        self.sel
-    }
-    fn len(&self) -> usize {
-        self.actions.len()
-    }
-}
 
 pub(crate) struct Float {
     pub tile: Tile,
@@ -358,22 +288,7 @@ const HEALTH_STALE: Duration = Duration::from_secs(15);
 /// (tiling.md §10 — safety visibility is not optional).
 const SAFETY_ROUTES: [&str; 3] = ["/account", "/brokers", "/entity/types"];
 
-/// Server reachability, for the safety indicator.
-#[derive(Clone, Copy, PartialEq)]
-enum Reach {
-    Connecting,
-    Ok,
-    Stale,
-    Unreachable,
-}
 
-/// The minimum safety signal — derived from /account + /brokers, never
-/// optional, never pausable.
-struct Safety {
-    reach: Reach,
-    kill_ok: bool,
-    live: bool,
-}
 
 /// What a pending pick will do once a widget kind is chosen.
 #[derive(Clone, Copy)]
@@ -481,332 +396,12 @@ impl Picker {
     }
 }
 
-/// One editable field, its widget decided by the schema property type.
-enum FieldInput {
-    Text(super::ui::TextInput),
-    Bool(bool),
-    Choice {
-        options: Vec<String>,
-        sel: usize,
-    },
-    Ref {
-        target: String,
-        options: Vec<(String, String)>,
-        sel: usize,
-    },
-}
 
-struct Field {
-    key: String,
-    label: String,
-    required: bool,
-    input: FieldInput,
-    readonly: bool,
-}
 
-/// What a form saves to.
-enum FormTarget {
-    Entity {
-        type_name: String,
-        record_id: Option<String>,
-    },
-    Plugin {
-        name: String,
-    },
-}
 
-/// A schema-generated create/edit form (modal, transient — never persisted).
-struct Form {
-    target: FormTarget,
-    fields: Vec<Field>,
-    focus: usize,
-    error: Option<String>,
-}
 
-impl Form {
-    /// A text/bool/enum field from a schema property description. `kind` is the
-    /// property/field type name; `options` is used for Enum.
-    fn field_from(
-        key: String,
-        label: String,
-        required: bool,
-        kind: &str,
-        options: Vec<String>,
-        cur: Option<&serde_json::Value>,
-    ) -> Field {
-        let input = match kind {
-            "Bool" | "boolean" => FieldInput::Bool(cur.and_then(|v| v.as_bool()).unwrap_or(false)),
-            "Enum" | "enum" => {
-                let sel = cur
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| options.iter().position(|o| o == s))
-                    .unwrap_or(0);
-                FieldInput::Choice { options, sel }
-            }
-            _ => FieldInput::Text(super::ui::TextInput::new(
-                cur.map(|v| {
-                    v.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .unwrap_or_default(),
-            )),
-        };
-        Field {
-            key,
-            label,
-            required,
-            input,
-            readonly: false,
-        }
-    }
 
-    /// Build from an entity type's schema, seeding values from `current` props.
-    fn build(
-        snap: &Snapshot,
-        type_name: &str,
-        record_id: Option<String>,
-        current: &serde_json::Map<String, serde_json::Value>,
-    ) -> Form {
-        let props = snap
-            .get("/entity/types")
-            .and_then(|v| v.get("types"))
-            .and_then(|v| v.as_array())
-            .and_then(|ts| {
-                ts.iter()
-                    .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(type_name))
-            })
-            .and_then(|t| t.get("properties"))
-            .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let fields = props
-            .iter()
-            .map(|p| {
-                let key = p
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let label = p
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&key)
-                    .to_string();
-                let required = p.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
-                let kind = p
-                    .get("type")
-                    .and_then(|t| t.get("kind"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Text");
-                // A reference property is a relation picker over the target
-                // type's records; its value is the chosen record's id.
-                if kind.eq_ignore_ascii_case("reference") {
-                    let target = p
-                        .get("type")
-                        .and_then(|t| t.get("target"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let options = ref_options(snap, &target);
-                    let cur = current.get(&key).and_then(|v| v.as_str());
-                    let sel = cur
-                        .and_then(|id| options.iter().position(|(oid, _)| oid == id))
-                        .unwrap_or(0);
-                    return Field {
-                        key,
-                        label,
-                        required,
-                        input: FieldInput::Ref {
-                            target,
-                            options,
-                            sel,
-                        },
-                        readonly: false,
-                    };
-                }
-                let options = p
-                    .get("type")
-                    .and_then(|t| t.get("options"))
-                    .and_then(|o| o.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Form::field_from(
-                    key.clone(),
-                    label,
-                    required,
-                    kind,
-                    options,
-                    current.get(&key),
-                )
-            })
-            .collect();
-        Form {
-            target: FormTarget::Entity {
-                type_name: type_name.to_string(),
-                record_id,
-            },
-            fields,
-            focus: 0,
-            error: None,
-        }
-    }
 
-    /// Build a plugin-config form from its descriptor + effective override. The
-    /// first field is the synthetic `enabled` toggle; secret fields are shown
-    /// read-only by their ref name (never their value).
-    fn build_plugin(name: &str, descriptor: &serde_json::Value, over: &serde_json::Value) -> Form {
-        let cfg = over.get("config").cloned().unwrap_or_default();
-        let enabled = over
-            .get("enabled")
-            .or_else(|| descriptor.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let mut fields = vec![Field {
-            key: "enabled".into(),
-            label: "enabled".into(),
-            required: false,
-            input: FieldInput::Bool(enabled),
-            readonly: false,
-        }];
-        if let Some(specs) = descriptor.get("fields").and_then(|v| v.as_array()) {
-            for spec in specs {
-                let key = spec
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let ty = spec
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("string");
-                let required = spec
-                    .get("required")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if ty == "secret" {
-                    let refname = spec.get("secretRef").and_then(|v| v.as_str());
-                    let shown = match refname {
-                        Some(r) => format!("(secret: {r})"),
-                        None => "(secret unset)".into(),
-                    };
-                    fields.push(Field {
-                        key: key.clone(),
-                        label: key,
-                        required,
-                        input: FieldInput::Text(super::ui::TextInput::new(shown)),
-                        readonly: true,
-                    });
-                    continue;
-                }
-                let options = spec
-                    .get("options")
-                    .and_then(|o| o.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let cur = cfg
-                    .get(&key)
-                    .or_else(|| spec.get("value"))
-                    .or_else(|| spec.get("default"));
-                fields.push(Form::field_from(
-                    key.clone(),
-                    key,
-                    required,
-                    ty,
-                    options,
-                    cur,
-                ));
-            }
-        }
-        Form {
-            target: FormTarget::Plugin {
-                name: name.to_string(),
-            },
-            fields,
-            focus: 0,
-            error: None,
-        }
-    }
-
-    /// Collect the editable fields into a props object, or an error message.
-    fn collect(&self) -> std::result::Result<serde_json::Value, String> {
-        let mut obj = serde_json::Map::new();
-        for f in &self.fields {
-            if f.readonly {
-                continue;
-            }
-            match &f.input {
-                FieldInput::Text(t) => {
-                    let t = t.value().trim();
-                    if t.is_empty() {
-                        if f.required {
-                            return Err(format!("'{}' is required", f.key));
-                        }
-                    } else {
-                        obj.insert(f.key.clone(), serde_json::Value::String(t.to_string()));
-                    }
-                }
-                FieldInput::Bool(b) => {
-                    obj.insert(f.key.clone(), serde_json::Value::Bool(*b));
-                }
-                FieldInput::Choice { options, sel } => {
-                    if let Some(o) = options.get(*sel) {
-                        obj.insert(f.key.clone(), serde_json::Value::String(o.clone()));
-                    }
-                }
-                FieldInput::Ref { options, sel, .. } => {
-                    match options.get(*sel).map(|(id, _)| id.as_str()) {
-                        Some(id) if !id.is_empty() => {
-                            obj.insert(f.key.clone(), serde_json::Value::String(id.to_string()));
-                        }
-                        // "— none —" selected: required references are rejected.
-                        _ if f.required => return Err(format!("'{}' is required", f.key)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(serde_json::Value::Object(obj))
-    }
-
-    /// The entity types this form's reference fields point at (so the app can
-    /// fetch their records to populate the pickers).
-    fn ref_targets(&self) -> Vec<String> {
-        self.fields
-            .iter()
-            .filter_map(|f| match &f.input {
-                FieldInput::Ref { target, .. } if !target.is_empty() => Some(target.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-/// One relation edge and the records currently linked on it.
-struct EdgeRow {
-    edge: String,
-    target_type: String,
-    related: Vec<(String, String)>,
-}
-
-/// The relations view for a record (modal): its edges, their linked records,
-/// with link (`a`) and unlink (`x`).
-struct RelationsView {
-    record_id: String,
-    record_label: String,
-    edges: Vec<EdgeRow>,
-    edge_sel: usize,
-    rel_sel: usize,
-    picker: Option<(Vec<(String, String)>, usize)>,
-}
 
 /// The console application state.
 pub struct App {
@@ -814,7 +409,6 @@ pub struct App {
     pub keymap: Keymap,
     pub pending: Pending,
     pub theme: Theme,
-    pub snapshot: Snapshot,
     line: (String, Severity),
     line_fresh: bool,
     buried: Vec<(String, Severity)>,
@@ -826,42 +420,20 @@ pub struct App {
     pub read_only: bool,
     mode: String,
     picker: Option<Picker>,
-    form: Option<Form>,
-    config_tab: super::config_modal::Tab,
-    config_side: super::config_modal::Side,
-    response_scroll: usize,
-    response_rect: Option<ratatui::layout::Rect>,
-    response_seen: u64,
     activity: super::activity::Log,
-    editors: std::collections::HashMap<u64, EditorState>,
-    editor_focus: Option<u64>,
-    config_host: super::config_modal::Host,
     keys_since: Option<Instant>,
     find: Option<Find>,
     slide_ms: u128,
-    store: super::widget::Store,
-    built: std::collections::HashMap<
-        u64,
-        (String, std::collections::BTreeMap<String, serde_json::Value>),
-    >,
-    effects: Vec<super::widget::Request>,
     started: Instant,
     pub last_ok: Option<Instant>,
     cmdline: Option<String>,
     completion: Option<Completion>,
-    sources: Vec<super::sources::Source>,
-    supervisor: super::source::Supervisor,
-    editor_request: bool,
-    config_picker: super::config_modal::Picker,
     floats: Vec<Float>,
     last_body: Option<Rect>,
     float_rects: Vec<Rect>,
-    config_sel_seen: Option<(super::grid::EditSection, usize)>,
     descriptions: super::command::Descriptions,
     perf: super::perf::Perf,
-    action_menu: Option<ActionMenu>,
     action_log: Vec<serde_json::Value>,
-    source_conflicts: Vec<String>,
     default_actions: Vec<super::action::Action>,
     last_workspace: Option<usize>,
     middleware: super::middleware::Stack,
@@ -875,15 +447,14 @@ pub struct App {
     key_echo: bool,
     drag: Option<FloatDrag>,
     float_focus: Option<usize>,
-    startup_health: Vec<(String, super::widget::Health)>,
-    health: std::collections::BTreeMap<String, (super::widget::Health, Instant)>,
+    startup_health: Vec<(String, super::row::Health)>,
+    health: std::collections::BTreeMap<String, (super::row::Health, Instant)>,
     last_heartbeat: Instant,
     progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
     progress_seq: u64,
     panel: Option<super::chrome::Panel>,
     drawer: bool,
     focus: FocusStack,
-    config_scroll: usize,
     /// Show the focused pane ALONE, filling the body — i3's `fullscreen`.
     ///
     /// A flag rather than a pane id. Held by id it would go stale the moment
@@ -892,14 +463,8 @@ pub struct App {
     /// operator presses it for, and moving focus while zoomed just zooms the
     /// next pane rather than silently dropping out.
     pub fullscreen: bool,
-    config_drop_hit: Option<ratatui::layout::Rect>,
-    config_option_hits: Vec<(u16, u16, u16, usize)>,
-    query_edit: Option<QueryEditor>,
     layout_path: PathBuf,
     tab_hits: Vec<(u16, u16, u16, u64)>,
-    config_tab_hits: Vec<super::config_modal::TabHit>,
-    config_rect: Option<Rect>,
-    config_btn_hits: Vec<super::config_modal::BtnHit>,
     leaf_hits: Vec<super::render::LeafHit>,
     last_click: Option<(u64, u16, Instant)>,
     alert_log: std::collections::VecDeque<serde_json::Value>,
@@ -917,120 +482,12 @@ const SPACE: Chord = Chord {
 /// Cap on the console's fired-alert log (bounds memory; newest are kept).
 const ALERT_LOG_CAP: usize = 200;
 
-/// Everything the config editor remembers about ONE widget.
-///
-/// Per leaf, because several widgets can be in edit mode at once and all of them
-/// draw. These were single values on the App: two open editors always showed the
-/// same tab, and scrolling one then focusing another opened the second at the
-/// first's offset — state from a widget the operator had left.
-///
-/// The FOCUSED editor's copy lives in the App's own fields (it is the one taking
-/// keys, and threading a map lookup through every keystroke would be noise);
-/// everyone else's is parked here and swapped back on focus (`sync_editor_focus`).
-#[derive(Debug, Default, Clone)]
-struct EditorState {
-    tab: super::config_modal::Tab,
-    side: super::config_modal::Side,
-    scroll: usize,
-    response_scroll: usize,
-    picker: super::config_modal::Picker,
-    query_edit: Option<QueryEditor>,
-}
 
-pub(crate) struct QueryEditor {
-    state: edtui::EditorState,
-    events: edtui::EditorEventHandler,
-}
 
-impl QueryEditor {
-    pub(crate) fn new(text: &str) -> QueryEditor {
-        let mut state = edtui::EditorState::new(edtui::Lines::from(text));
-        // **Opens in INSERT, not vim's NORMAL.**
-        //
-        // `e` means "edit this query", so the next keystroke has to be text.
-        // edtui starts in NORMAL, which would make `e` then `i` the way to type
-        // one character — and "I press keys and nothing happens" is the exact
-        // complaint this editor was brought in to fix.
-        //
-        // Esc still reaches NORMAL for the motions, and Esc again closes the
-        // box. So a vim user loses nothing and everyone else needs to know
-        // nothing.
-        state.mode = edtui::EditorMode::Insert;
-        QueryEditor {
-            state,
-            events: edtui::EditorEventHandler::default(),
-        }
-    }
 
-    pub(crate) fn text(&self) -> String {
-        self.state.lines.clone().into()
-    }
 
-    pub(crate) fn at_rest(&self) -> bool {
-        self.state.mode == edtui::EditorMode::Normal
-    }
 
-    pub(crate) fn key(&mut self, k: crossterm::event::KeyEvent) {
-        self.events.on_key_event(k, &mut self.state);
-    }
 
-    pub(crate) fn view(&mut self, theme: &super::theme::Theme) -> edtui::EditorView<'_, '_> {
-        // No status line: edtui's default theme puts one on the bottom row of
-        // whatever rect it is given, which here is the console's own query box
-        // — a second mode indicator, inside a pane, over our text. The console
-        // already says what is capturing keys, in the status bar, once.
-        //
-        // WRAPPED, because a query is prose-shaped: one long SELECT is
-        // ordinary, and a line running off the right edge is text the operator
-        // cannot read and, while typing, cannot see themselves write.
-        edtui::EditorView::new(&mut self.state)
-            .theme(
-                edtui::EditorTheme::default()
-                    .hide_status_line()
-                    // OUR caret, not edtui's white-on-black default. There is
-                    // one answer in this console to "where does the next
-                    // character land" and it is `Theme::cursor` — a box that
-                    // used a different one would be the sixth caret spelling,
-                    // which is the class just retired.
-                    .cursor_style(theme.cursor())
-                    .base(ratatui::style::Style::default().fg(theme.text).bg(theme.bg))
-                    .selection_style(theme.selected()),
-            )
-            .wrap(true)
-    }
-}
-
-impl Clone for QueryEditor {
-    /// Cloned by its TEXT — and comes back READY TO TYPE, like a freshly
-    /// opened one.
-    ///
-    /// The cursor position is not carried, because carrying it means carrying
-    /// edtui's whole state and the gain is a caret in the same column rather
-    /// than the first. The MODE is deliberately reset to insert: you park an
-    /// editor by moving to another pane mid-edit, and coming back unable to
-    /// type would be the surprise.
-    fn clone(&self) -> QueryEditor {
-        QueryEditor::new(&self.text())
-    }
-}
-
-impl std::fmt::Debug for QueryEditor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueryEditor").field("text", &self.text()).finish()
-    }
-}
-
-impl From<&str> for QueryEditor {
-    fn from(s: &str) -> QueryEditor {
-        QueryEditor::new(s)
-    }
-}
-
-impl From<String> for QueryEditor {
-    fn from(s: String) -> QueryEditor {
-        QueryEditor::new(&s)
-    }
-}
 
 /// Who owns the keyboard right now.
 ///
@@ -1056,13 +513,7 @@ enum Owner {
     Rename,
     Palette,
     CommandLine,
-    Form,
-    Relations,
     Picker,
-    ActionMenu,
-    Dropdown,
-    TextField,
-    WidgetRaw,
     None,
 }
 
@@ -1085,7 +536,6 @@ enum Owner {
 /// correction: the plan's flat one-slot `Focus` is the wrong shape.
 enum Focus {
     Rename(super::render::Rename),
-    Relations(RelationsView),
 }
 
 impl Focus {
@@ -1094,7 +544,6 @@ impl Focus {
     fn owner(&self) -> Owner {
         match self {
             Focus::Rename(_) => Owner::Rename,
-            Focus::Relations(_) => Owner::Relations,
         }
     }
 }
@@ -1176,19 +625,7 @@ impl FocusStack {
         }
     }
 
-    fn relations(&self) -> Option<&RelationsView> {
-        match self.find(Owner::Relations) {
-            Some(Focus::Relations(r)) => Some(r),
-            _ => None,
-        }
-    }
 
-    fn relations_mut(&mut self) -> Option<&mut RelationsView> {
-        match self.find_mut(Owner::Relations) {
-            Some(Focus::Relations(r)) => Some(r),
-            _ => None,
-        }
-    }
 }
 
 /// Where an owner is DRAWN./// Where an owner is DRAWN.
@@ -1203,11 +640,7 @@ enum Layer {
     InPlace,
     CommandLine,
     Picker,
-    Form,
-    Relations,
-    ConfigEditors,
     Palette,
-    ActionMenu,
     Help,
 }
 
@@ -1229,18 +662,12 @@ impl Owner {
     /// below it, and the config editor's dropdown ranked under three overlays it
     /// was painted over. Nothing reached two of those at once, so they were
     /// latent — which is what the two shipped freezes are the reachable end of.
-    const ALL: [Owner; 11] = [
+    const ALL: [Owner; 5] = [
         Owner::Help,
         Owner::Rename,
         Owner::Palette,
         Owner::CommandLine,
-        Owner::Form,
-        Owner::Relations,
         Owner::Picker,
-        Owner::ActionMenu,
-        Owner::Dropdown,
-        Owner::TextField,
-        Owner::WidgetRaw,
     ];
 
     pub(crate) fn typing(self) -> Option<&'static str> {
@@ -1248,22 +675,11 @@ impl Owner {
             Owner::CommandLine => Some("CMD"),
             Owner::Palette => Some("FIND"),
             Owner::Rename => Some("RENAME"),
-            Owner::TextField => Some("QUERY"),
-            Owner::Form => Some("FORM"),
-            // A widget capturing raw keys IS typing — a grid's `/` search and
-            // its rule prompts both land here, and they were the surfaces with
-            // the least to show for themselves.
-            Owner::WidgetRaw => Some("TYPING"),
-            // The HELP page and the widget PICKER both eat every letter into a
+            // The HELP page and the pane PICKER both eat every letter into a
             // query while they are up — they were the two surfaces that
             // captured keys and said nothing anywhere.
             Owner::Help => Some("SEARCH"),
             Owner::Picker => Some("ADD"),
-            // `Relations` is a LIST of edges, not a buffer — it holds
-            // `edge_sel`/`rel_sel` and no text. Naming it here lit the bar as
-            // if something were capturing when nothing was, which is the same
-            // lie as saying nothing while something is.
-            Owner::Relations | Owner::ActionMenu | Owner::Dropdown => None,
             // Nobody is typing; the bar shows the editing mode instead.
             Owner::None => None,
         }
@@ -1275,12 +691,8 @@ impl Owner {
             Owner::Help => Layer::Help,
             Owner::Palette => Layer::Palette,
             Owner::CommandLine => Layer::CommandLine,
-            Owner::Form => Layer::Form,
-            Owner::Relations => Layer::Relations,
             Owner::Picker => Layer::Picker,
-            Owner::ActionMenu => Layer::ActionMenu,
-            Owner::Dropdown | Owner::TextField => Layer::ConfigEditors,
-            Owner::Rename | Owner::WidgetRaw | Owner::None => Layer::InPlace,
+            Owner::Rename | Owner::None => Layer::InPlace,
         }
     }
 }
@@ -1309,8 +721,6 @@ impl App {
             keymap: Keymap::default(),
             pending: Pending::default(),
             theme: Theme::dark(),
-            snapshot: Snapshot::default(),
-            supervisor: super::source::Supervisor::new(),
             // The opening hint names the two ways IN — find a pane, add a pane
             // — before the ways to look things up. `Ctrl-R` leads because
             // reaching a pane is the most-used motion in a tiling console, and
@@ -1327,43 +737,22 @@ impl App {
             read_only: false,
             mode: "normal".into(),
             picker: None,
-            form: None,
-            config_tab: super::config_modal::Tab::default(),
-            config_side: super::config_modal::Side::default(),
-            response_scroll: 0,
-            response_rect: None,
-            response_seen: 0,
             activity: super::activity::Log::default(),
-            editors: std::collections::HashMap::new(),
-            editor_focus: None,
-            config_host: super::config_modal::Host::Inline,
             keys_since: None,
             find: None,
             slide_ms: super::ui::SLIDE_MS,
-            store: super::widget::Store::new(),
-            built: std::collections::HashMap::new(),
-            effects: Vec::new(),
             started: Instant::now(),
             last_ok: None,
             cmdline: None,
             completion: None,
-            sources: super::sources::builtin(),
-            editor_request: false,
-            config_picker: super::config_modal::Picker::default(),
             floats: Vec::new(),
             last_body: None,
             float_rects: Vec::new(),
-            config_sel_seen: None,
             descriptions: super::command::Descriptions::builtin(),
             perf: super::perf::Perf::new(),
-            action_menu: None,
             action_log: Vec::new(),
-            source_conflicts: Vec::new(),
             default_actions: Vec::new(),
             fullscreen: false,
-            config_drop_hit: None,
-            config_option_hits: Vec::new(),
-            query_edit: None,
             last_workspace: None,
             middleware: super::middleware::Stack::new(),
             selected: None,
@@ -1384,7 +773,6 @@ impl App {
             panel: None,
             drawer: false,
             focus: FocusStack::default(),
-            config_scroll: 0,
             // The default workspace's file. Under test it is a scratch path
             // instead: `App::new` is called by forty-odd tests, `run` overwrites
             // this for the real thing, and a test that reached a save — `:write`,
@@ -1410,9 +798,6 @@ impl App {
                 ))
             },
             tab_hits: Vec::new(),
-            config_tab_hits: Vec::new(),
-            config_rect: None,
-            config_btn_hits: Vec::new(),
             leaf_hits: Vec::new(),
             last_click: None,
             alert_log: std::collections::VecDeque::new(),
@@ -1425,23 +810,10 @@ impl App {
     /// The shortest cadence any VISIBLE widget asked for, or `None` when none
     /// animates — in which case the loop does no extra work at all.
     fn tick_due(&self) -> Option<std::time::Duration> {
-        self.store.values().filter_map(|w| w.tick_interval()).min()
+        None
     }
 
-    /// Advance every self-updating widget and mark the frame dirty.
-    fn tick_widgets(&mut self) {
-        for w in self.store.values_mut() {
-            if w.tick_interval().is_some() {
-                w.on_tick();
-            }
-        }
-        self.dirty = true;
-    }
 
-    fn poll_widgets(&mut self) -> Vec<super::widget::Request> {
-        let snap = &self.snapshot;
-        self.store.values_mut().flat_map(|w| w.poll(snap)).collect()
-    }
 
     /// Record a fired alert: prepend to the log (bounded), mirror it into the
     /// snapshot for the Notices widget, and flash the status line.
@@ -1456,249 +828,13 @@ impl App {
         while self.alert_log.len() > ALERT_LOG_CAP {
             self.alert_log.pop_back();
         }
-        let mirror: Vec<serde_json::Value> = self.alert_log.iter().cloned().collect();
-        self.snapshot
-            .insert("/console/alerts", serde_json::json!({ "alerts": mirror }));
         self.say(format!("⚑ {severity}: {source} — {message}"), alert_severity(severity));
         self.dirty = true;
     }
 
-    /// Build/drop widget instances so the store mirrors the tree's leaves —
-    /// including their CONFIG, not just their existence.
-    ///
-    /// A widget is constructed from its config and caches what it read (the
-    /// source name, the entity type, the grid's rules). Building only into a
-    /// vacant slot therefore left the tree and the instance disagreeing after
-    /// every config change made from the app side: picking a new data source
-    /// wrote the name onto the leaf and the pane went on reading the old one.
-    ///
-    /// Drift rebuilds. That costs the instance's view state (cursor, search,
-    /// and a `mock` pane's generated rows), which is why a change the widget
-    /// made ITSELF is recorded by [`mark_configured`](Self::mark_configured)
-    /// rather than rebuilt — those arrive per keystroke, and the widget has
-    /// already applied them.
-    fn sync_store(&mut self) {
-        let mut live = std::collections::HashSet::new();
-        let mut leaves = Vec::new();
-        fn walk(
-            t: &Tile,
-            out: &mut Vec<(
-                u64,
-                String,
-                std::collections::BTreeMap<String, serde_json::Value>,
-            )>,
-        ) {
-            match t {
-                Tile::Leaf { id, widget, .. } => {
-                    out.push((*id, widget.kind.clone(), widget.config.clone()));
-                }
-                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
-            }
-        }
-        // BOTH layers. A floated pane whose leaf never reached this walk would
-        // have its widget instance dropped on the next frame and render nothing
-        // — the pane would appear to empty itself the moment it was floated.
-        for root in self.layer_roots() {
-            walk(root, &mut leaves);
-        }
-        for (id, kind, config) in leaves {
-            live.insert(id);
-            if self.built.get(&id) == Some(&(kind.clone(), config.clone())) {
-                continue;
-            }
-            if let Some(mut w) = super::widget::build(&kind, &config) {
-                // The rebuild carries the operator's interaction state across.
-                // A widget is rebuilt because its CONFIG changed; nothing about
-                // that means they stopped typing into it, and a fresh Grid
-                // arrives in Normal mode with the cursor at the top — which
-                // closed the config editor on the keystroke that made the edit.
-                if let (Some(prev), Some(next)) = (
-                    self.store.get(&id).and_then(|p| p.grid()),
-                    w.grid_mut(),
-                ) {
-                    next.adopt_interaction(prev);
-                }
-                self.store.insert(id, w);
-                self.built.insert(id, (kind, config));
-            }
-        }
-        self.store.retain(|id, _| live.contains(id));
-        // The file's default row actions, into every grid, every frame. Pushed
-        // rather than read once at build time so editing `actions.toml` reaches
-        // panes that are already open — and kept OUT of each widget's own
-        // config, which is why the grid holds them in a separate field that
-        // `config_json` never writes.
-        if !self.default_actions.is_empty() {
-            for w in self.store.values_mut() {
-                if let Some(g) = w.grid_mut() {
-                    g.set_default_actions(&self.default_actions);
-                }
-            }
-        }
-        // A closed pane must not leave an offset behind for a later pane to
-        // inherit through a reused id.
-        self.pane_scroll.retain(|id, _| live.contains(id));
-        self.built.retain(|id, _| live.contains(id));
-    }
 
-    /// Record the focused leaf's config as what its live instance already
-    /// reflects, so [`sync_store`](Self::sync_store) does not rebuild it.
-    ///
-    /// For changes the widget raised itself: hiding a column or committing an
-    /// alert rule writes the config back through the same door an operator's
-    /// edit uses, and rebuilding there would drop the grid out of edit mode on
-    /// the keystroke that made the edit.
-    fn mark_configured(&mut self, id: u64) {
-        if !self.store.contains_key(&id) {
-            return;
-        }
-        let snapshot = self
-            .layer_roots()
-            .find_map(|r| Self::leaf_by_id(r, id))
-            .and_then(|t| match t {
-                Tile::Leaf { widget, .. } => Some((widget.kind.clone(), widget.config.clone())),
-                _ => None,
-            });
-        if let Some(pair) = snapshot {
-            self.built.insert(id, pair);
-        }
-    }
 
-    pub(crate) fn heartbeat(&mut self) {
-        self.last_heartbeat = Instant::now();
-        let now = Instant::now();
-        // The console's own timings ride the same cadence as everything else's
-        // health — one place that asks every component how it is doing.
-        self.publish_perf();
 
-        // Widgets — every one, whether or not it has anything to say.
-        let mut reports: Vec<(String, super::widget::Health)> = Vec::new();
-        for (id, w) in &self.store {
-            let name = self.layer_roots().find_map(|r| Self::leaf_by_id(r, *id))
-                .and_then(|t| match t {
-                    Tile::Leaf { name, widget, .. } => {
-                        Some(super::render::leaf_label(name.as_deref(), widget))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| format!("widget:{id}"));
-            reports.push((format!("widget:{name}"), w.health(&self.snapshot)));
-        }
-
-        // Facts established at startup — config files that would not parse, and
-        // the like. A component type with no running part to observe still has
-        // a health, and it is usually the one nobody finds out about.
-        reports.extend(self.startup_health.iter().cloned());
-
-        // Messages that lost the status line before anyone could read them.
-        //
-        // The line is one slot, so a burst — startup writes it seven times
-        // before the first draw — can only show its last. Without this the rest
-        // are simply gone, and "the console told me nothing" is TRUE. One row,
-        // not one per message, because the board is a summary and this is
-        // bounded either way.
-        if !self.buried.is_empty() {
-            let worst = self
-                .buried
-                .iter()
-                .map(|(_, s)| *s)
-                .max()
-                .unwrap_or(Severity::Warn);
-            let list: Vec<&str> = self.buried.iter().map(|(m, _)| m.as_str()).collect();
-            let what = format!(
-                "{} message{} you did not see: {}",
-                list.len(),
-                if list.len() == 1 { "" } else { "s" },
-                list.join(" · ")
-            );
-            reports.push((
-                "status:overwritten".to_string(),
-                if worst >= Severity::Error {
-                    super::widget::Health::Down(what)
-                } else {
-                    super::widget::Health::Degraded(what)
-                },
-            ));
-        }
-
-        // The LAYOUT: a second console on the same profile runs read-only, so
-        // every `:w` it does silently changes nothing. Announced once at
-        // startup before this, which is exactly when an operator is least
-        // likely to be reading the status line.
-        reports.push((
-            "layout".into(),
-            if self.read_only {
-                super::widget::Health::Degraded(
-                    "read-only — another console holds this profile".into(),
-                )
-            } else {
-                super::widget::Health::Ok
-            },
-        ));
-
-        // The server connection.
-        let conn = match self.last_ok {
-            Some(t) if t.elapsed() <= STALE => super::widget::Health::Ok,
-            Some(t) => super::widget::Health::Down(format!(
-                "no data for {}s",
-                t.elapsed().as_secs()
-            )),
-            None if self.started.elapsed() <= GRACE => super::widget::Health::Ok,
-            None => super::widget::Health::Down("never connected".into()),
-        };
-        reports.push(("server".into(), conn));
-
-        // Each data source, from the state its service is already in.
-        for (name, svc) in self.supervisor.services() {
-            let h = match svc.state() {
-                super::source::State::Running => super::widget::Health::Ok,
-                super::source::State::Starting => super::widget::Health::Degraded("starting".into()),
-                super::source::State::Lagging { dropped } => {
-                    super::widget::Health::Degraded(format!("dropped {dropped}"))
-                }
-                super::source::State::Retrying { error, attempt } => {
-                    super::widget::Health::Degraded(format!("retry #{attempt}: {error}"))
-                }
-                super::source::State::Failed { error } => {
-                    super::widget::Health::Down(error.clone())
-                }
-                super::source::State::Stopped => super::widget::Health::Down("stopped".into()),
-            };
-            reports.push((format!("source:{name}"), h));
-        }
-
-        let live: Vec<String> = reports.iter().map(|(who, _)| who.clone()).collect();
-        for (who, h) in reports {
-            self.health.insert(who, (h, now));
-        }
-        // A component that no longer exists is not unhealthy — it is gone. Only
-        // things the console can still name are kept, so a closed pane does not
-        // leave a permanent "stale" entry nobody can act on.
-        self.health
-            .retain(|who, _| live.iter().any(|l| l == who) || !who.starts_with("widget:"));
-        self.publish_health();
-        self.dirty = true;
-    }
-
-    /// Mirror the board into the snapshot, so the `health` widget reads it the
-    /// same way every other widget reads its data — through the snapshot,
-    /// rather than reaching into the app for a private field.
-    fn publish_health(&mut self) {
-        let rows: Vec<serde_json::Value> = self
-            .health_board()
-            .into_iter()
-            .map(|(who, h, stale)| {
-                serde_json::json!({
-                    "component": who,
-                    "state": h.label(),
-                    "detail": h.why(),
-                    "stale": stale,
-                })
-            })
-            .collect();
-        self.snapshot
-            .insert("/console/health", serde_json::json!({ "health": rows }));
-    }
 
     /// Mirror the frame counters into the snapshot, so the `perf` widget reads
     /// them the way every widget reads its data.
@@ -1733,35 +869,13 @@ impl App {
         if let (Some(fps), Some(obj)) = (self.perf.fps(), body.as_object_mut()) {
             obj.insert("fps".into(), serde_json::json!(fps));
         }
-        self.snapshot.insert("/console/perf", body);
+        let _ = body;
     }
 
     pub(crate) fn heartbeat_due(&self) -> bool {
         self.last_heartbeat.elapsed() >= HEARTBEAT
     }
 
-    pub(crate) fn health_board(&self) -> Vec<(String, super::widget::Health, bool)> {
-        let mut out: Vec<(String, super::widget::Health, bool)> = self
-            .health
-            .iter()
-            .map(|(who, (h, at))| {
-                let stale = at.elapsed() > HEALTH_STALE;
-                let shown = if stale && *h == super::widget::Health::Ok {
-                    super::widget::Health::Degraded(format!(
-                        "no report for {}s",
-                        at.elapsed().as_secs()
-                    ))
-                } else {
-                    h.clone()
-                };
-                (who.clone(), shown, stale)
-            })
-            .collect();
-        // Worst first: the board exists to answer "is anything wrong", and the
-        // answer must not be below the fold.
-        out.sort_by(|a, b| b.1.rank().cmp(&a.1.rank()).then_with(|| a.0.cmp(&b.0)));
-        out
-    }
 
     /// What the status bar draws for progress: the most recently updated
     /// reporter, and how many others are live.
@@ -1792,65 +906,8 @@ impl App {
         self.progress.values().any(|(_, frac, _)| frac.is_none())
     }
 
-    /// Mirror the focused widget's selected record into the snapshot as
-    /// `/console/selection`, so a Detail pane can follow it (in-instance
-    /// master-detail). Widgets without a selection leave the last one in place.
-    fn update_selection(&mut self) {
-        let sel = self.focused_widget()
-            .and_then(|w| w.selection(&self.snapshot));
-        if let Some(v) = sel {
-            self.snapshot.insert("/console/selection", v);
-        }
-    }
 
-    /// Effect requests to run since the last check (the run loop drains these).
-    pub fn take_effects(&mut self) -> Vec<super::widget::Request> {
-        std::mem::take(&mut self.effects)
-    }
 
-    /// Derive the minimum safety signal from the snapshot + reachability.
-    fn safety(&self) -> Safety {
-        let acct = self.snapshot.get("/account");
-        let reach = match acct {
-            Some(_) => match self.last_ok {
-                Some(t) if t.elapsed() > STALE => Reach::Stale,
-                _ => Reach::Ok,
-            },
-            None => {
-                if self.started.elapsed() < GRACE {
-                    Reach::Connecting
-                } else {
-                    Reach::Unreachable
-                }
-            }
-        };
-        let kill_ok = match acct {
-            Some(a) => !a
-                .get("kill_switch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            None => true,
-        };
-        let live = self
-            .snapshot
-            .get("/brokers")
-            .and_then(|v| v.get("brokers"))
-            .and_then(|v| v.as_array())
-            .map(|bs| {
-                bs.iter().any(|b| {
-                    b.get("connected")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        && !b.get("paper").and_then(|v| v.as_bool()).unwrap_or(true)
-                })
-            })
-            .unwrap_or(false);
-        Safety {
-            reach,
-            kill_ok,
-            live,
-        }
-    }
 
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
@@ -1924,19 +981,9 @@ impl App {
             }
         }
         walk(&self.tree, &mut out);
-        for kind in widget::catalog() {
-            out.push(FindItem::Widget {
-                kind: kind.to_string(),
-            });
-        }
-        for t in widget::entity_types(&self.snapshot) {
-            out.push(FindItem::Widget {
-                kind: format!("table:{t}"),
-            });
-            out.push(FindItem::Widget {
-                kind: format!("records:{t}"),
-            });
-        }
+        // No view kinds to offer yet — the registry that replaces the widget
+        // catalog does not exist. The palette still finds PANES, which is the
+        // half that never depended on the data layer.
         out
     }
 
@@ -2112,10 +1159,6 @@ impl App {
         }
     }
 
-    fn config_modal_open(&self) -> bool {
-        self.focused_widget()
-            .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
-    }
 
     /// Whether something owns the pointer, the way [`Owner`] says who owns the
     /// keyboard.
@@ -2137,10 +1180,7 @@ impl App {
             Owner::Rename
                 | Owner::Palette
                 | Owner::CommandLine
-                | Owner::Form
-                | Owner::Relations
                 | Owner::Picker
-                | Owner::ActionMenu
         )
         // NOT `Owner::TextField`. The query box is INSIDE the config editor,
         // not an overlay above it, so the editor's own controls have to stay
@@ -2181,44 +1221,22 @@ impl App {
             Owner::Rename => self.focus.has(Owner::Rename),
             Owner::Palette => self.find.is_some(),
             Owner::CommandLine => self.cmdline.is_some(),
-            Owner::Form => self.form.is_some(),
-            Owner::Relations => self.focus.has(Owner::Relations),
-            Owner::Picker => self.picker.is_some(),
-            Owner::ActionMenu => self.action_menu.is_some(),
-            Owner::Dropdown => self.config_modal_open() && self.config_picker.open && !pending,
-            // The buffer AND an editor open on the DETAIL tab — exactly what
-            // `detail_key` requires before it will serve.
-            //
-            // The predicate used to be the buffer alone, and `Some` with the
-            // editor shut is reachable: clicking SAVE mid-Name routes `Esc` to
-            // the widget, which leaves edit mode and closes the editor
-            // underneath the buffer. The owner then swallowed every KEY and
-            // `modal_open()` swallowed every CLICK, leaving only Ctrl-C — the
-            // console had to be killed. `drop_orphaned_detail_edit` clears the
-            // stale buffer, but it is a repair; this is the rule, and it is the
-            // same rule the class test holds for every owner: what claims the
-            // keyboard is what will actually be drawn.
-            // The config editor's text buffer, on the tab that draws it.
-            Owner::TextField => {
-                self.config_modal_open()
-                    && self.query_edit.is_some()
-                    && self.config_tab() == super::config_modal::Tab::Source
-            }
-            Owner::WidgetRaw => self.focused_wants_raw() && !pending,
+            // A picker stands aside while a key sequence is building, so the
+            // trie gets its second key rather than the picker eating it.
+            Owner::Picker => self.picker.is_some() && !pending,
             Owner::None => false,
         }
     }
 
-    /// The overlay layers to paint, bottom-most first.
+    /// The layers to paint, back to front — [`Owner::ALL`] reversed, so whoever
+    /// holds the keyboard is painted LAST and nothing covers them.
     ///
-    /// DERIVED from [`Owner::ALL`], reversed — the least-important overlay is
-    /// painted first and the most-important last, so whoever has the keyboard is
-    /// on top. That is the coupling that did not exist: the draw order was a
-    /// separate sequence of `if …is_some()` calls whose order WAS the z-order,
-    /// maintained by hand next to a precedence list it did not read.
-    ///
-    /// Only the layers that are actually up, and each once — three owners share
-    /// the config editors' layer.
+    /// Derived from the same list the keyboard uses rather than hand-ordered
+    /// beside it. Drawing used to be its own sequence of `if …is_some()` calls
+    /// whose order WAS the z-order, with nothing tying it to the precedence
+    /// list, and the two disagreed in three places. An owner active but not
+    /// drawn is a frozen console; an owner drawn under something else is a
+    /// keystroke going somewhere the operator cannot see. Both have shipped.
     fn overlay_layers(&self) -> Vec<Layer> {
         let mut out: Vec<Layer> = Vec::new();
         for o in Owner::ALL.into_iter().rev() {
@@ -2242,43 +1260,14 @@ impl App {
     /// pass also CLEARS the tab and button hit maps and re-derives which editor
     /// is focused, so skipping it would leave click targets pointing into an
     /// editor that has closed.
-    fn layer_up(&self, l: Layer) -> bool {
-        matches!(l, Layer::ConfigEditors)
+    fn layer_up(&self, _l: Layer) -> bool {
+        false
     }
 
-    /// Drop a config-editor text buffer that has outlived what draws it.
-    ///
-    /// A buffer left `Some` with the editor shut, or with its tab no longer
-    /// showing, used to swallow every KEY and every CLICK and leave only
-    /// Ctrl-C. Both routes are closed elsewhere now — the owner predicate
-    /// requires the editor AND the tab, and the click path meets the modal guard
-    /// first — so this is belt to their braces, and it also keeps a stale buffer
-    /// from reappearing when the editor is opened again.
-    fn drop_orphaned_detail_edit(&mut self) {
-        let orphaned = !self.config_modal_open()
-            || self.config_tab() != super::config_modal::Tab::Source;
-        if self.query_edit.is_some() && orphaned {
-            // COMMIT it, do not drop it. A click on the rail — the only way in,
-            // since the buffer owns every key — used to throw away everything
-            // typed: `set_config_tab(Filters)` orphans the box and this cleared
-            // it, while SAVE and RUN both commit first. Losing an operator's
-            // work to a stray click is the worst outcome available here, and
-            // committing costs nothing: the layout is not written until SAVE.
-            self.close_query_edit();
-        }
-    }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
-        // Focus may have moved since the last key (a click, a command). Pick up
-        // the focused editor's own state before anything reads it — and again
-        // after, because the key just handled may have been the thing that
-        // moved focus (`Ctrl-w l`), and the next reader must not see the state
-        // of the pane that was left.
-        self.sync_editor_focus();
         self.handle_key_inner(k);
-        self.sync_editor_focus();
-        self.drop_orphaned_detail_edit();
     }
 
     fn handle_key_inner(&mut self, k: KeyEvent) {
@@ -2398,242 +1387,12 @@ impl App {
                 self.cmdline_key(&k);
                 return;
             }
-            Owner::Form => {
-                self.form_key(&k);
-                return;
-            }
-            Owner::Relations => {
-                self.relations_key(k.code);
-                return;
-            }
             Owner::Picker => {
                 self.picker_key(&k);
                 return;
             }
-            Owner::ActionMenu => {
-                self.action_menu_key(&k);
-                return;
-            }
-            // A menu owns every key while it is dropped down: one that fell
-            // through would act on a widget the operator cannot even see.
-            Owner::Dropdown => {
-                self.source_picker_key(k.code);
-                return;
-            }
-            // The return value is the point: a handler that DECLINES the key
-            // must not have swallowed it. `detail_key` refuses under three
-            // conditions and this arm used to return regardless, so any state
-            // the owner claimed but the handler would not serve ate every
-            // keystroke — Esc and `:` included — until the console was killed.
-            // Both known routes into that state are closed above; this makes
-            // the next one a fall-through instead of a lockup.
-            Owner::TextField => {
-                // The query box, first: it is a config-editor text buffer like
-                // the DETAIL fields, and it has to own its letters BEFORE the
-                // editor's own — `E` detaches the editor, so typing `SELECT`
-                // into a buffer that got its keys later lost both of them and
-                // committed `SLCT`.
-                if let Some(ed) = &mut self.query_edit {
-                    // F5 RUNS IT, mid-sentence. This is the workflow — write a
-                    // query, run it, read the response — and a run key that
-                    // needed the box CLOSED first would break it in half.
-                    if k.code == crossterm::event::KeyCode::F(5) {
-                        self.run_query();
-                        self.dirty = true;
-                        return;
-                    }
-                    // Esc belongs to the EDITOR while it is inserting — that is
-                    // vim's own rule, and taking it would leave INSERT mode
-                    // unleavable. Once the editor is in NORMAL, Esc is the
-                    // console's and closes the box.
-                    if k.code == crossterm::event::KeyCode::Esc && ed.at_rest() {
-                        self.close_query_edit();
-                        return;
-                    }
-                    // Everything else is the editor's: motions, insert, delete,
-                    // visual selection, undo. See `QueryEditor` — this box used
-                    // to be an append-only String with no cursor at all, which
-                    // is the wrong shape for SQL.
-                    ed.key(k);
-                    self.dirty = true;
-                    return;
-                }
-            }
-            // The grid's own search / rule prompt: the app's `:`/`g`/digit
-            // leaders must not steal characters meant for its buffer.
-            Owner::WidgetRaw => {
-                let _ = self.route_to_widget(Chord::from_event(&k));
-                return;
-            }
             // Nobody is typing. Everything below is a shortcut.
             Owner::None => {}
-        }
-        // `E` moves the widget config editor between its two hosts: over the
-        // pane (where the thing being configured is) and floating (room to
-        // work). Handled here rather than in the grid because the HOST is a
-        // property of the layout, not of the widget — the widget only knows it
-        // is being edited, not where the form is drawn.
-        //
-        // No text-capture guard is needed any more: this line is unreachable
-        // unless `Owner::None`. The one case ownership deliberately does not
-        // cover is a widget capturing text with a key sequence mid-flight, so
-        // that is still asked directly.
-        if k.code == crossterm::event::KeyCode::Char('E')
-            && self.config_modal_open()
-            && !self.focused_wants_raw()
-        {
-            self.config_host = match self.config_host {
-                super::config_modal::Host::Inline => super::config_modal::Host::Float,
-                super::config_modal::Host::Float => super::config_modal::Host::Inline,
-            };
-            return;
-        }
-        // While a key SEQUENCE is mid-build the editor's own keys stand aside.
-        // `Ctrl-w h` is "focus the pane on the left", not "go to the HELP tab" —
-        // the rail's mnemonics were eating the second half of every window
-        // command whenever an editor happened to be open, so `Ctrl-w s`,
-        // `Ctrl-w h` and `Ctrl-w l` all silently changed tabs instead.
-        let editing_keys = self.config_modal_open() && !self.pending.is_active();
-        // While the config modal is open (the focused widget is in edit mode),
-        // the arrows drive the editor as the TWO PANES it is: `←`/`→` move
-        // between the rail and the body, `↑`/`↓` move within whichever holds
-        // the keyboard.
-        //
-        // All four used to cycle the rail — `←`/`→` as "a horizontal spelling of
-        // the same step". That left the body reachable only by `j`/`k`, which an
-        // operator who reached the tab by clicking it has no reason to guess,
-        // and it spent two keys saying what one already said.
-        //
-        // `j`/`k` still reach the body from EITHER side, unchanged: they fall
-        // through this whole chain to the widget, whose edit cursor runs down
-        // columns/filters/alerts/actions. So the keyboard path that existed
-        // before still works, and `←`/`→` add the one that did not.
-        //
-        // Not while the grid is capturing text: a rule prompt is mid-sentence,
-        // and moving the tab or the pane out from under it would strand what was
-        // typed.
-        if editing_keys && !self.focused_wants_raw() {
-            use crossterm::event::KeyCode;
-            use super::config_modal::Side;
-            match k.code {
-                KeyCode::Left => {
-                    self.set_config_side(Side::Rail);
-                    return;
-                }
-                KeyCode::Right => {
-                    self.set_config_side(Side::Body);
-                    return;
-                }
-                // On the rail, up and down walk it. On the body they are the
-                // body's own motion and fall through to the widget, which reads
-                // them exactly as it reads `j`/`k`.
-                KeyCode::Up | KeyCode::Down if self.config_side() == Side::Rail => {
-                    let dir = if k.code == KeyCode::Down { 1 } else { -1 };
-                    self.set_config_tab(self.config_tab().cycle(dir));
-                    return;
-                }
-                _ => {}
-            }
-        }
-        // F5 RUNS the query — the key every query tool runs on, and free here.
-        //
-        // Deliberately not `^R`: that is the fixed find-a-pane alias, and an
-        // editor claiming it would swallow a navigation key whenever one
-        // happened to be open. That is the shape of two bugs this console
-        // already fixed (`Ctrl-w h` reaching the HELP tab, `E` eating a rename),
-        // and the KEYMAP tab carries a note about a third.
-        if editing_keys
-            && self.config_tab() == super::config_modal::Tab::Source
-            && k.code == crossterm::event::KeyCode::F(5)
-        {
-            self.run_query();
-            return;
-        }
-        // `^E` hands the source SQL to the operator's own editor. Flagged
-        // rather than done here: the terminal belongs to the event loop, and
-        // spawning a full-screen editor from under the draw path would leave
-        // the console and the editor fighting over the screen.
-        if editing_keys
-            && self.config_tab() == super::config_modal::Tab::Source
-            && k.code == crossterm::event::KeyCode::Char('e')
-            && k.modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
-        {
-            self.editor_request = true;
-            return;
-        }
-        // The config body scrolls with the keys every pager uses. Claimed while
-        // the editor is open: the grid's own edit mode does not use them, and a
-        // scrollbar the operator can see but not move is decoration.
-        if editing_keys && !self.focused_wants_raw() {
-            use crossterm::event::KeyCode;
-            let page = 8;
-            let ctrl = k
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL);
-            let delta = match k.code {
-                KeyCode::PageDown => page,
-                KeyCode::PageUp => -page,
-                KeyCode::Char('d') if ctrl => page,
-                KeyCode::Char('u') if ctrl => -page,
-                _ => 0,
-            };
-            if delta != 0 {
-                self.scroll_config(delta);
-                return;
-            }
-        }
-        // On the SOURCE tab, `+`/`-` step the refresh interval — the keyboard
-        // half of the field beside the dropdown. A spinner rather than a text
-        // cursor: the field is three characters wide, and every value it can
-        // hold is one a poller can honour.
-        if editing_keys
-            && self.config_tab() == super::config_modal::Tab::Source
-            && !self.focused_wants_raw()
-        {
-            let step = match k.code {
-                crossterm::event::KeyCode::Char('+') | crossterm::event::KeyCode::Char('=') => 1,
-                crossterm::event::KeyCode::Char('-') => -1,
-                _ => 0,
-            };
-            if step != 0 {
-                self.step_refresh(step);
-                self.dirty = true;
-                return;
-            }
-        }
-        // On the SOURCE tab, Enter drops the list down.
-        //
-        // Enter only — NOT Space. Space toggles a column in the grid's own edit
-        // mode, and binding it here swallowed that: the column stayed visible
-        // and nothing said why. Gating on the SOURCE tab keeps this clear of the
-        // FILTERS/ALERTS tabs, where the grid's editor owns the keys.
-        // The query BOX. `e` opens it for typing, `^E` hands the whole thing to
-        // $EDITOR — the pair a `git commit` message offers, for the same reason:
-        // one line in place, anything real in the editor you already know.
-        if editing_keys
-            && self.config_tab() == super::config_modal::Tab::Source
-            && !self.focused_wants_raw()
-            && self.query_edit.is_none()
-            && k.code == crossterm::event::KeyCode::Char('e')
-        {
-            self.query_edit = Some(QueryEditor::new(&self.focused_sql()));
-            self.dirty = true;
-            return;
-        }
-        if editing_keys
-            && self.config_tab() == super::config_modal::Tab::Source
-            && !self.focused_wants_raw()
-            && k.code == crossterm::event::KeyCode::Enter
-        {
-            let current = self.focused_source();
-            let options = self.source_options();
-            self.config_picker.details = self.source_details(&options);
-            self.config_picker.options = options;
-            self.config_picker.what = super::config_modal::Pick::Source;
-            self.config_picker.open_on(&current);
-            self.dirty = true;
-            return;
         }
         // The rail's mnemonics: the highlighted letter jumps straight to its
         // tab, in EITHER case — pressing the lit character is the whole point of
@@ -2660,16 +1419,6 @@ impl App {
         let bare = !k.modifiers.intersects(
             crossterm::event::KeyModifiers::ALT | crossterm::event::KeyModifiers::CONTROL,
         );
-        if editing_keys && bare && !self.focused_wants_raw() {
-            if let crossterm::event::KeyCode::Char(c) = k.code {
-                if let Some(tab) = super::config_modal::Tab::from_key(c) {
-                    if c.is_ascii_uppercase() || !self.tab_claims_key(c) {
-                        self.set_config_tab(tab);
-                        return;
-                    }
-                }
-            }
-        }
         // In a non-normal mode, Esc returns to normal (i3/vim convention),
         // unless a key sequence is mid-build (then it cancels the sequence).
         if self.mode != "normal"
@@ -2707,7 +1456,6 @@ impl App {
             Resolve::Pending => {}
             // A key the tile layer didn't claim goes to the focused widget.
             Resolve::None => {
-                let claimed = self.route_to_widget(chord);
                 // Space opens the drawer on the whole keymap — a leader that
                 // SHOWS you the map, which is the standard answer to a keyboard
                 // app having more bindings than anyone remembers.
@@ -2715,7 +1463,7 @@ impl App {
                 // It is a FALLBACK, taken only once the focused widget has
                 // declined: a grid in edit mode uses Space to toggle a column,
                 // and a leader that outranked it would silently break that.
-                if !claimed && self.mode == "normal" && chord == SPACE {
+                if self.mode == "normal" && chord == SPACE {
                     self.drawer = true;
                     self.pending.reset();
                 }
@@ -2786,252 +1534,16 @@ impl App {
         self.dirty = true;
     }
 
-    /// The tab the FOCUSED editor is showing.
-    fn config_tab(&self) -> super::config_modal::Tab {
-        self.config_tab
-    }
 
-    /// Park the focused editor's state and pick up the newly focused one's.
-    ///
-    /// Called wherever focus might have moved — from a key, a click, or a
-    /// command — rather than at each of those sites, so no path can forget. A
-    /// no-op when focus has not moved, which is nearly every call.
-    fn sync_editor_focus(&mut self) {
-        let now = self.focused_pane().map(Tile::id);
-        if now == self.editor_focus {
-            return;
-        }
-        if let Some(prev) = self.editor_focus {
-            self.editors.insert(
-                prev,
-                EditorState {
-                    tab: self.config_tab,
-                    side: self.config_side,
-                    scroll: self.config_scroll,
-                    response_scroll: self.response_scroll,
-                    picker: std::mem::take(&mut self.config_picker),
-                    // The query buffer parks with its editor, so switching panes
-                    // and coming back finds what was half-typed.
-                    query_edit: self.query_edit.take(),
-                },
-            );
-        }
-        let next = now
-            .and_then(|id| self.editors.remove(&id))
-            .unwrap_or_default();
-        self.config_tab = next.tab;
-        self.config_side = next.side;
-        self.config_scroll = next.scroll;
-        self.response_scroll = next.response_scroll;
-        self.config_picker = next.picker;
-        self.query_edit = next.query_edit;
-        self.editor_focus = now;
-    }
 
-    /// Which pane of the FOCUSED editor the arrows are driving.
-    fn config_side(&self) -> super::config_modal::Side {
-        self.config_side
-    }
 
-    /// Move the keyboard between the editor's two panes.
-    ///
-    /// Deliberately NOT called from [`Self::set_config_tab`]: a mnemonic pressed
-    /// while the body has the keyboard picks a tab without taking the keyboard
-    /// back, which is what makes press-to-go-then-press-to-act still read as one
-    /// gesture. A CLICK on the rail does move it, because the pointer said which
-    /// pane it meant.
-    fn set_config_side(&mut self, side: super::config_modal::Side) {
-        if self.config_side != side {
-            self.config_side = side;
-            self.dirty = true;
-        }
-    }
 
-    /// Show a config tab, from a key or a click.
-    ///
-    /// The one place the tab changes, so the scroll offset is always reset with
-    /// it: line 40 of a SQL query means nothing in a four-line list of alerts,
-    /// and a body that opened already scrolled past its content reads as empty.
-    fn set_config_tab(&mut self, tab: super::config_modal::Tab) {
-        if self.config_tab != tab {
-            // A different tab: start it at the top. Line 40 of a SQL query means
-            // nothing in a four-line list of alerts.
-            self.config_scroll = 0;
-            // And SHUT any open dropdown. It belongs to a control on the tab
-            // being left, and it owns the keyboard while it is open
-            // (`Owner::Dropdown`) — so leaving it open froze the modal: nothing
-            // drew it, every key was swallowed, and `Enter` committed a change
-            // to a setting the operator could no longer see. Gating the DRAW on
-            // what it is choosing fixed the wrong half of that on its own.
-            self.config_picker.close();
-        }
-        self.config_tab = tab;
-        self.dirty = true;
-    }
 
-    /// Scroll the config body by `delta` lines, never above the top. The bottom
-    /// is clamped by the renderer, which is the only thing that knows how many
-    /// lines the content became once it was wrapped.
-    fn scroll_config(&mut self, delta: isize) {
-        self.config_scroll = self.config_scroll.saturating_add_signed(delta);
-        self.dirty = true;
-    }
 
-    /// Whether the tab currently showing spends this letter on its own editor,
-    /// and so must keep it rather than treating it as a jump.
-    fn tab_claims_key(&self, c: char) -> bool {
-        use super::config_modal::Tab;
-        match self.config_tab() {
-            // `d` deletes the rule under the cursor on both, so neither may let
-            // it reach the rail — the tab showing keeps its own letters.
-            Tab::Filters => c == 'f' || c == 'd',
-            Tab::Alerts => c == 'a' || c == 'h' || c == 'd',
-            // `d` deletes the action under the cursor here too.
-            Tab::Actions => c == 'c' || c == 'd',
-            // `e` opens the query box, so SOURCE keeps it.
-            Tab::Source => c == 'e',
-            Tab::Keymap => false,
-        }
-    }
 
-    /// A click on one of the config header's controls.
-    ///
-    /// SAVE flushes the layout and closes. Closing means leaving the grid's edit
-    /// mode, because the modal is DERIVED from it — routing an `Esc` to the
-    /// widget is the only way to shut it. (Config edits already apply as they
-    /// are made, so this is a commit point, not a transaction boundary.)
-    fn press_config_button(&mut self, which: super::config_modal::Btn) {
-        match which {
-            super::config_modal::Btn::Interval => self.step_refresh(1),
-            super::config_modal::Btn::Run => self.run_query(),
-            super::config_modal::Btn::Save => {
-                // COMMIT WHAT IS ON SCREEN FIRST. Enter is a newline in the
-                // query box now, so the buffer is normally still open when SAVE
-                // is pressed — and saving the STORED query while an edited one
-                // is visible would persist something the operator can see is
-                // not what they wrote.
-                self.close_query_edit();
-                self.save_layout_now();
-                self.config_picker.close();
-                let esc = Chord {
-                    code: crossterm::event::KeyCode::Esc,
-                    ctrl: false,
-                    alt: false,
-                };
-                let _ = self.route_to_widget(esc);
-            }
-        }
-        self.dirty = true;
-    }
 
-    /// **Close the query box, keeping what was typed.**
-    ///
-    /// The one exit. There were four sites that took `query_edit` and three
-    /// policies between them: SAVE and RUN committed, a click that orphaned the
-    /// box committed, and Esc from vim NORMAL simply dropped it — so the key an
-    /// operator reaches for to put a box away was the one path that threw their
-    /// query on the floor.
-    ///
-    /// Committing costs nothing and cannot surprise anyone: it writes the
-    /// widget's in-memory config, and the layout is not written to disk until
-    /// SAVE. Discarding is the surprise.
-    ///
-    /// `sync_editor_focus` is deliberately NOT a caller. Parking a buffer with
-    /// its pane is a different verb from closing it, and collapsing the two
-    /// would commit on every focus change.
-    fn close_query_edit(&mut self) {
-        if let Some(sql) = self.query_edit.take().as_ref().map(QueryEditor::text) {
-            self.commit_query(&sql);
-        }
-        self.dirty = true;
-    }
 
-    /// **Run the focused pane's query now.**
-    ///
-    /// Three steps, in this order, and the order is the whole behaviour:
-    ///
-    /// 1. Commit whatever is in the query box, so what RUNS is what the
-    ///    operator can SEE. A button that ran the stored query while an edited
-    ///    one was on screen would be lying about which.
-    /// 2. Push the new config to the supervisor, so the service is running this
-    ///    query and not the one before it.
-    /// 3. Restart it unconditionally. `sync` skips a service already running
-    ///    the same config — correct for a diff on every tick, and exactly wrong
-    ///    for a button whose job is to re-run what is in front of you. Pressing
-    ///    RUN twice runs it twice.
-    ///
-    /// Writes NOTHING to disk. SAVE persists the configuration; this executes
-    /// one query. A console where the only way to see a result is to save is
-    /// one that makes you commit before you can check.
-    fn run_query(&mut self) {
-        // What is on screen wins over what is stored.
-        if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
-            self.commit_query(&sql);
-        }
-        let source = self.focused_source();
-        if source.is_empty() {
-            self.say(
-                "no data source selected — press Enter to pick one".to_string(),
-                Severity::Warn,
-            );
-            return;
-        }
-        // So the service picks up the query just committed before it is
-        // restarted, rather than re-running the previous one.
-        self.sync_sources();
-        if self.supervisor.restart(&source) {
-            self.say(format!("running `{source}`"), Severity::Info);
-        } else {
-            // NAME THE ACTUAL CAUSE.
-            //
-            // This said "`X` is not running — check the SOURCE list" for three
-            // completely different problems, and sent the operator to the one
-            // place that could not show them any of the three. "Not running" is
-            // the SYMPTOM; there are exactly three reasons for it and the
-            // console knows which.
-            let why = self.why_not_running(&source);
-            self.say(why, Severity::Warn);
-        }
-        self.dirty = true;
-    }
 
-    /// Why pressing RUN found no service — in the operator's terms, not the
-    /// supervisor's.
-    ///
-    /// Three distinct causes, and telling them apart is the whole point:
-    ///
-    /// 1. **The pane cannot read a source at all.** Only the `data` widget
-    ///    consumes one; every other grid reads a server ROUTE. The SOURCE tab
-    ///    is drawn for all of them, so an operator can pick a source on a
-    ///    `bots` pane, watch the dropdown accept it, and get nothing — the
-    ///    setting is stored and no code ever reads it.
-    /// 2. **No source by that name exists.** The console's own database is off
-    ///    by default, so a layout naming `SurrealDB` after a fresh install
-    ///    refers to something that is not in the list.
-    /// 3. **It exists and is not up yet** — the ordinary case, and the only one
-    ///    the old message described.
-    fn why_not_running(&self, source: &str) -> String {
-        let reads_a_source = self
-            .focused_pane()
-            .map(Tile::id)
-            .and_then(|id| self.store.get(&id))
-            .is_some_and(|w| {
-                w.data_needs()
-                    .iter()
-                    .any(|k| matches!(k, super::widget::DataKey::Source(_)))
-            });
-        if !reads_a_source {
-            return format!(
-                "this pane reads a server route, not a data source —                  add a `data` pane to query `{source}`"
-            );
-        }
-        if !self.sources.iter().any(|s| s.name == source) {
-            return format!(
-                "no source named `{source}` — switch the console's database on                  with `[database] enabled = true` in settings.toml, or add it                  to sources.toml"
-            );
-        }
-        format!("`{source}` has not started yet — see `:sources`")
-    }
 
     /// The focused pane's display name — what its border says.
     fn focused_display_name(&self) -> String {
@@ -3043,90 +1555,9 @@ impl App {
         }
     }
 
-    /// Step the focused widget's refresh interval and persist it.
-    fn step_refresh(&mut self, delta: i32) {
-        let Some(id) = self.focused_pane().map(Tile::id) else {
-            return;
-        };
-        let current = self.focused_refresh();
-        let next = super::config_modal::step_interval(&current, delta);
-        self.set_leaf_config(id, &serde_json::json!({ "refresh": next }));
-        self.say(format!("refresh: {next}"), Severity::Info);
-    }
 
-    /// The poll cadence: the FASTEST interval any visible widget asks for, and
-    /// never slower than the `REFRESH` floor.
-    ///
-    /// One cadence for the whole console, not a timer per widget. Fetches are
-    /// coalesced across widgets by route, so a per-widget timer would still have
-    /// to agree with every other widget sharing that route — the minimum is the
-    /// only answer that keeps every widget at least as fresh as it asked for.
-    /// A widget can therefore speed the poll up but never slow it below the
-    /// default, so one forgotten `1h` cannot stall the others.
-    pub fn refresh_every(&self) -> Duration {
-        fn walk(t: &Tile, out: &mut Vec<u64>) {
-            match t {
-                Tile::Leaf { widget, .. } => {
-                    if let Some(s) =
-                        super::config_modal::interval_secs(super::config_modal::interval_of(
-                            widget.config.get("refresh").and_then(|v| v.as_str()),
-                        ))
-                    {
-                        out.push(s.max(1));
-                    }
-                }
-                // Only what is SHOWING: a tab nobody is looking at should not set
-                // the rate for the tab they are.
-                Tile::Split {
-                    layout: SplitLayout::Tabbed | SplitLayout::Stacked,
-                    children,
-                    focused,
-                    ..
-                } => {
-                    if let Some(c) = children.get(*focused) {
-                        walk(c, out);
-                    }
-                }
-                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
-            }
-        }
-        let mut secs = Vec::new();
-        walk(&self.tree, &mut secs);
-        match secs.into_iter().min() {
-            Some(s) => Duration::from_secs(s).min(REFRESH),
-            None => REFRESH,
-        }
-    }
 
-    /// The focused widget's refresh interval, or the default.
-    fn focused_refresh(&self) -> String {
-        match self.focused_pane() {
-            Some(Tile::Leaf { widget, .. }) => super::config_modal::interval_of(
-                widget.config.get("refresh").and_then(|v| v.as_str()),
-            )
-            .to_string(),
-            _ => super::config_modal::INTERVAL_DEFAULT.to_string(),
-        }
-    }
 
-    /// Keys while a dropdown is open. `j`/`k` are safe here — unlike the command
-    /// line, a menu is not a text field, so the vim keys mean what they mean
-    /// everywhere else in the console.
-    ///
-    /// ONE handler for every list the editor drops down; where the chosen value
-    /// GOES is the list's own business, carried on the picker rather than
-    /// inferred from which tab happens to be showing.
-    fn source_picker_key(&mut self, code: crossterm::event::KeyCode) {
-        use crossterm::event::KeyCode;
-        match code {
-            KeyCode::Esc => self.config_picker.close(),
-            KeyCode::Down | KeyCode::Char('j') => self.config_picker.step(1),
-            KeyCode::Up | KeyCode::Char('k') => self.config_picker.step(-1),
-            KeyCode::Enter | KeyCode::Char(' ') => self.choose_config_option(),
-            _ => {}
-        }
-        self.dirty = true;
-    }
 
     /// The source the focused widget currently reads.
     fn focused_source(&self) -> String {
@@ -3144,102 +1575,9 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// What the dropdown offers: the configured data sources, plus whatever
-    /// this widget already names so a source set by hand never vanishes from its
-    /// own list.
-    ///
-    /// Configuration order is kept — an operator who put their busiest store
-    /// first meant it — and only the tail is sorted.
-    fn source_options(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.sources.iter().map(|s| s.name.clone()).collect();
-        let current = self.focused_source();
-        if !current.is_empty() && !out.contains(&current) {
-            out.push(current);
-        }
-        out.dedup();
-        out
-    }
 
-    /// What each source in the dropdown IS, and what it is carrying.
-    ///
-    /// A list of bare names cannot answer the question the operator has while
-    /// looking at it — which of these has the data I want — so every row now
-    /// says its driver and, once the supervisor has it running, its state and
-    /// how many rows have arrived. A source that has never been started says
-    /// only what it is, which is the honest answer: nothing has been read yet.
-    ///
-    /// Read from the SNAPSHOT, the same place the `sources` widget reads, rather
-    /// than from a second count kept for this list.
-    fn source_details(&self, names: &[String]) -> Vec<String> {
-        names
-            .iter()
-            .map(|name| {
-                let kind = self
-                    .sources
-                    .iter()
-                    .find(|s| &s.name == name)
-                    .map(|s| s.kind.clone())
-                    .unwrap_or_default();
-                match self.snapshot.source(name) {
-                    // Running and delivering: the row count is the thing worth
-                    // knowing, and the state only when it is not `running` —
-                    // a word repeated down every row carries nothing.
-                    Some(v) => {
-                        let rows = v.table.rows.len();
-                        let state = if v.state == "running" {
-                            String::new()
-                        } else {
-                            format!("{} · ", v.state)
-                        };
-                        if kind.is_empty() {
-                            format!("{state}{rows} rows")
-                        } else {
-                            format!("{kind} · {state}{rows} rows")
-                        }
-                    }
-                    None => kind,
-                }
-            })
-            .collect()
-    }
 
-    /// Commit the dropdown's highlighted choice and close it.
-    ///
-    /// ONE routine for the key and the click. Written twice, the two would drift
-    /// the first time a third kind of dropdown appeared — and a click that set a
-    /// value without closing the list, or closed without setting it, is the
-    /// half-applied state this exists to prevent.
-    fn choose_config_option(&mut self) {
-        if let Some(name) = self.config_picker.chosen().map(str::to_string) {
-            // One kind of dropdown today. `Pick` is still an enum so a second
-            // one has somewhere to go and this becomes a match again.
-            self.set_focused_source(&name);
-        }
-        self.config_picker.close();
-    }
 
-    /// Open the dropdown the current tab's control belongs to.
-    ///
-    /// Also one routine for the key and the click, for the same reason: the
-    /// options and the `what` have to be set together, and a list opened with
-    /// the previous tab's `what` writes the wrong setting on Enter.
-    fn open_config_dropdown(&mut self) {
-        // Only SOURCE has a dropdown today. `Tab` is matched rather than compared
-        // so a second one is a compile error here rather than a control that
-        // draws a caret and does nothing.
-        #[allow(clippy::single_match)]
-        match self.config_tab() {
-            super::config_modal::Tab::Source => {
-                let current = self.focused_source();
-                let options = self.source_options();
-                self.config_picker.details = self.source_details(&options);
-                self.config_picker.options = options;
-                self.config_picker.what = super::config_modal::Pick::Source;
-                self.config_picker.open_on(&current);
-            }
-            _ => {}
-        }
-    }
 
     /// The focused widget's stored query.
     fn focused_sql(&self) -> String {
@@ -3301,16 +1639,16 @@ impl App {
     /// redrew its own title on every keystroke, and only the FOCUSED widget can
     /// be in a mode anyway.
     fn focused_kind(&self) -> String {
-        let kind = match self.focused_pane() {
+        match self.focused_pane() {
             Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
-            _ => return String::new(),
-        };
-        match self.focused_widget()
-            .and_then(|w| w.mode())
-        {
-            Some(m) => format!("{kind} · {}", m.to_uppercase()),
-            None => kind,
+            _ => String::new(),
         }
+    }
+
+    /// Unused shim kept out of the way while the data layer is absent.
+    #[allow(dead_code)]
+    fn focused_kind_unused(&self) {
+        let kind = String::new();
     }
 
     /// Where you are: the active root tab.
@@ -3336,59 +1674,11 @@ impl App {
     /// command set rather than merely save keystrokes.
     fn refresh_completion(&mut self) {
         self.completion = match &self.cmdline {
-            Some(line) => Completion::compute(line, &self.completion_sources()),
+            Some(line) => Completion::compute(line, &Default::default()),
             None => None,
         };
     }
 
-    /// What the completer is allowed to offer, gathered from live state: the
-    /// entity types the server declares, the widgets that can be placed, and
-    /// this layout's root tabs.
-    fn completion_sources(&self) -> Sources {
-        let types = self
-            .snapshot
-            .get("/entity/types")
-            .and_then(|v| v.get("types"))
-            .and_then(|v| v.as_array())
-            .map(|ts| {
-                ts.iter()
-                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let tabs = match &self.tree {
-            Tile::Split {
-                layout: SplitLayout::Tabbed | SplitLayout::Stacked,
-                children,
-                ..
-            } => children
-                .iter()
-                .enumerate()
-                // The STORED name, not the shouted label: completing `MONITOR`
-                // into the line would insert a value `:tab` had to match
-                // case-insensitively to accept — the same trap `:rename`
-                // documents avoiding.
-                .map(|(i, c)| super::render::tab_name(c, i))
-                .collect(),
-            _ => Vec::new(),
-        };
-        Sources {
-            focused_tab: self
-                .focused_root_tab()
-                .and_then(|id| match &self.tree {
-                    Tile::Split { children, .. } => children
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.id() == id)
-                        .map(|(i, c)| super::render::tab_name(c, i)),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            focused_pane: self.focused_display_name(),
-            types,
-            tabs,
-        }
-    }
 
     /// Keys while the which-key drawer is open. The drawer does not have its own
     /// key handling so much as it SHOWS the pending key sequence: every key
@@ -3443,102 +1733,8 @@ impl App {
             self.say(format!("unknown command: {verb} (`:commands` lists them)"), Severity::Warn);
             return;
         };
-        self.run_action(c, &rest);
     }
 
-    /// Run a resolved command. Reached from `:` and from a key binding, so the
-    /// two can never diverge.
-    fn run_action(&mut self, c: &'static super::command::Command, rest: &[&str]) {
-        match c.name {
-            "quit" => self.quit = true,
-            "write" => self.save_layout_now(),
-            "wq" => {
-                self.save_layout_now();
-                self.quit = true;
-            }
-            "close" => self.close_focused_pane(),
-            "workspace" => self.cmd_tab(rest),
-            "rename" => self.cmd_rename(rest, c),
-            "sources" => self.cmd_sources(rest),
-            "new" => match rest.first() {
-                Some(t) => self.dispatch_request(super::widget::Request::New {
-                    type_name: (*t).to_string(),
-                }),
-                None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
-            },
-            "search" => self.cmd_search(rest),
-            "find" => self.open_find(&rest.join(" ")),
-            // i3's `move container to workspace <n|next|prev|back>`. The
-            // relative ones matter because moving a pane one workspace over is
-            // the common case and naming the number is the part you have to stop
-            // and work out.
-            "move" => {
-                let here = match &self.tree {
-                    Tile::Split { focused, .. } => *focused + 1,
-                    Tile::Leaf { .. } => 1,
-                };
-                let n = match &self.tree {
-                    Tile::Split { children, .. } => children.len().max(1),
-                    Tile::Leaf { .. } => 1,
-                };
-                match rest.first().copied() {
-                    Some("next") => self.move_to_workspace(here % n + 1),
-                    Some("prev") => {
-                        self.move_to_workspace(if here == 1 { n } else { here - 1 });
-                    }
-                    Some("back") => match self.last_workspace {
-                        Some(w) => self.move_to_workspace(w),
-                        None => self.say("no workspace to go back to", Severity::Info),
-                    },
-                    _ => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
-                        Some(n) => self.move_to_workspace(n),
-                        None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
-                    },
-                }
-            }
-            "theme" => self.cmd_container_theme(rest, c),
-            "fixed" => self.set_container_fixed(true),
-            "dynamic" => self.set_container_fixed(false),
-            "events" => self.show_widget("health", "health"),
-            "perf" => match rest.first() {
-                Some(&"reset") => {
-                    self.perf.reset();
-                    self.publish_perf();
-                    self.say("frame counters reset", Severity::Ok);
-                    self.dirty = true;
-                }
-                _ => {
-                    self.publish_perf();
-                    self.show_widget("perf", "frame timings");
-                }
-            },
-            "keys" => {
-                self.key_echo = !self.key_echo;
-                {
-                    let (m, sv): (String, Severity) = if self.key_echo {
-                    (
-                        "key echo ON — press a key to see how it arrived".into(),
-                        Severity::Ok,
-                    )
-                } else {
-                    ("key echo off".into(), Severity::Info)
-                };
-                    self.say(m, sv);
-                }
-            }
-            "commands" => self.cmd_commands(),
-            "help" => self.show_keys(),
-            // Unreachable while the table and this match agree; reported rather
-            // than ignored so a command added to one and not the other is
-            // visible instead of silently doing nothing.
-            other => {
-                self.say(
-                    format!("command '{other}' is registered but not implemented"),
-                    Severity::Warn,
-                )
-            }
-        }
-    }
 
     /// The focused pane, whichever LAYER has it.
     ///
@@ -3567,25 +1763,6 @@ impl App {
         }
     }
 
-    /// The live widget instance of the FOCUSED pane, in whichever layer holds it.
-    ///
-    /// Every "what is the focused widget doing?" question goes through this. The
-    /// lookup was written out four times — `self.tree.focused_leaf()` then
-    /// `store.get` — and all four read the TILING tree while the keys they were
-    /// deciding about went to `focused_pane()`. With a float focused that meant:
-    /// `/` opened the float's row search and the next `:` opened the command line
-    /// instead of typing into it; `e` drew the config editor over the float while
-    /// `config_modal_open()` said false, so its rail and DETAIL field were inert;
-    /// the published selection kept describing a tiled pane, so a `detail` pane
-    /// showed another pane's record; and the status bar read one pane's kind with
-    /// another pane's mode.
-    ///
-    /// One question, one answer. A new "focused widget" query uses this rather
-    /// than reaching for `self.tree`.
-    fn focused_widget(&self) -> Option<&dyn super::widget::Widget> {
-        let id = self.focused_pane().map(Tile::id)?;
-        self.store.get(&id).map(std::convert::AsRef::as_ref)
-    }
 
     /// Read side of [`focused_layer_mut`](Self::focused_layer_mut).
     fn focused_layer(&self) -> &Tile {
@@ -3987,14 +2164,13 @@ impl App {
         self.health.insert(
             "config:theme".into(),
             (
-                super::widget::Health::Degraded(format!(
+                super::row::Health::Degraded(format!(
                     "{} container theme override(s) unusable",
                     problems.len()
                 )),
                 Instant::now(),
             ),
         );
-        self.publish_health();
     }
 
     /// Go to workspace `n` (1-based), creating it if it is not there yet.
@@ -4137,65 +2313,7 @@ impl App {
         self.dirty = true;
     }
 
-    /// Keys while the action menu is up: move the highlight, choose, dismiss.
-    fn action_menu_key(&mut self, k: &KeyEvent) {
-        let Some(menu) = self.action_menu.as_mut() else {
-            return;
-        };
-        let n = menu.actions.len();
-        match k.code {
-            crossterm::event::KeyCode::Esc => self.action_menu = None,
-            crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Down => {
-                menu.sel = if n == 0 { 0 } else { (menu.sel + 1) % n };
-            }
-            crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Up => {
-                menu.sel = if n == 0 { 0 } else { (menu.sel + n - 1) % n };
-            }
-            crossterm::event::KeyCode::Enter => self.choose_action(),
-            // A digit picks straight off the list, the way the drawer's
-            // numbered rows do — a short menu should not need three keys.
-            crossterm::event::KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                let i = c.to_digit(10).expect("ascii digit") as usize - 1;
-                if i < n {
-                    menu.sel = i;
-                    self.choose_action();
-                }
-            }
-            _ => {}
-        }
-        self.dirty = true;
-    }
 
-    /// Emit the highlighted action's event and close the menu.
-    ///
-    /// The console does not interpret the event. It says what happened, to
-    /// what, and leaves it on the board for whatever is listening — which today
-    /// may be nothing, and that is a legitimate outcome the status line states
-    /// plainly rather than pretending something occurred.
-    fn choose_action(&mut self) {
-        let Some(menu) = self.action_menu.take() else {
-            return;
-        };
-        let Some(action) = menu.actions.get(menu.sel) else {
-            return;
-        };
-        let what = match (&menu.column, menu.keys.len()) {
-            (Some(col), _) => format!("column `{col}`"),
-            (None, 1) => "1 row".to_string(),
-            (None, n) => format!("{n} rows"),
-        };
-        let event = serde_json::json!({
-            "event": action.event(),
-            "action": action.id,
-            "source": menu.source,
-            "rows": menu.keys,
-            "column": menu.column,
-            "at": chrono::Local::now().format("%H:%M:%S").to_string(),
-        });
-        self.publish_action_event(event);
-        self.say(format!("{} → {} on {what}", action.label(), action.event()), Severity::Ok);
-        self.dirty = true;
-    }
 
     /// What is on the status line — its text and its severity.
     pub fn status(&self) -> (&str, Severity) {
@@ -4276,42 +2394,6 @@ impl App {
         }
     }
 
-    /// Append to the console's action-event log and republish it.
-    ///
-    /// The log is the SEAM. Nothing in the console consumes these events; they
-    /// are published to the snapshot under `/console/actions` so a widget — or
-    /// a plugin, when plugins exist — reads them the way every widget reads its
-    /// data. Bounded, because an operator hammering `Enter` must not grow a
-    /// list nobody is draining.
-    fn publish_action_event(&mut self, event: serde_json::Value) {
-        const KEEP: usize = 200;
-        // Through the layers FIRST. A layer may observe (the file sink records
-        // it) or swallow it, and a swallowed event reaches neither the log nor
-        // the snapshot — otherwise "swallowed" would mean "recorded anyway".
-        let Some(event) = self.middleware.event(event) else {
-            return;
-        };
-        // Whatever a layer needed to say lands on the health board, where a
-        // failing audit log is visible without being fatal.
-        let problems = self.middleware.problems();
-        if let Some(p) = problems.first() {
-            let health = super::widget::Health::Degraded(if problems.len() == 1 {
-                p.clone()
-            } else {
-                format!("{} problems: {}", problems.len(), problems.join("; "))
-            });
-            set_health(self, "middleware", health);
-        }
-        self.action_log.push(event);
-        let over = self.action_log.len().saturating_sub(KEEP);
-        if over > 0 {
-            self.action_log.drain(..over);
-        }
-        // Newest first: a log read at a glance is read from the top.
-        let rows: Vec<serde_json::Value> = self.action_log.iter().rev().cloned().collect();
-        self.snapshot
-            .insert("/console/actions", serde_json::json!({ "actions": rows }));
-    }
 
     /// `:move <n>` — i3's `move container to workspace n`.
     ///
@@ -4416,47 +2498,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Focus a pane of `kind`, adding one if there is none.
-    ///
-    /// Focus-or-create rather than always-create: a command run twice should
-    /// take the operator to the thing, not litter the layout with copies of it.
-    /// That is what makes `:events` safe to reach for repeatedly, which is how
-    /// a health board is actually used.
-    fn show_widget(&mut self, kind: &str, what: &str) {
-        // Already open somewhere? Go there.
-        let existing = {
-            let mut found = None;
-            fn walk(t: &Tile, kind: &str, found: &mut Option<u64>) {
-                match t {
-                    Tile::Leaf { id, widget, .. } if widget.kind == kind && found.is_none() => {
-                        *found = Some(*id);
-                    }
-                    Tile::Split { children, .. } => {
-                        for c in children {
-                            walk(c, kind, found);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            walk(&self.tree, kind, &mut found);
-            found
-        };
-        match existing {
-            Some(id) => {
-                self.tree.focus_leaf(id);
-                self.say(format!("{what}: here"), Severity::Info);
-            }
-            None => {
-                self.tree.add_widget(self.selected, spec_from_pick(kind));
-                self.say(format!("{what}: opened"), Severity::Ok);
-            }
-        }
-        // The board is assembled on a heartbeat; asking for it should not mean
-        // waiting up to one for the pane to fill.
-        self.heartbeat();
-        self.dirty = true;
-    }
 
     /// `:search [term]` — set the focused widget's row search; no term clears
     /// it. Global: it works on whatever is focused, via the one grid accessor
@@ -4467,7 +2508,8 @@ impl App {
             self.say("nothing focused", Severity::Warn);
             return;
         };
-        match self.store.get_mut(&id).and_then(|w| w.grid_mut()) {
+        let _ = id;
+        match None::<&mut super::grid::Grid> {
             Some(g) => {
                 g.set_query(&term);
                 // Report what the GRID holds, not what was typed — if the two
@@ -4501,78 +2543,6 @@ impl App {
         self.say(list, Severity::Info);
     }
 
-    /// `:rename [tab|widget] [name]` — rename the focused tab or pane.
-    ///
-    /// With a name, it renames and is done — the scriptable form, and what a
-    /// binding or a macro would use. WITHOUT one it starts an in-place edit on
-    /// the thing itself, seeded with its current name: the operator is looking
-    /// at what they are renaming, so that is where the typing goes.
-    ///
-    /// Defaults to the pane, because that is the thing under the cursor; `tab`
-    /// says otherwise. Both spellings of the pane (`widget`, `pane`) work — the
-    /// tab strip calls them tabs and the border calls them widgets, and an
-    /// operator should not have to know which word this command prefers.
-    /// `:sources` — report every service, or drive one.
-    ///
-    /// The verbs are explicit rather than a toggle: `stop` on something already
-    /// stopped should be a no-op an operator can type twice, not a restart.
-    fn cmd_sources(&mut self, rest: &[&str]) {
-        let (verb, name) = (rest.first().copied(), rest.get(1).copied());
-        let (msg, sev) = match (verb, name) {
-            (None, _) => {
-                let running = self.supervisor.services().count();
-                let bad = self
-                    .supervisor
-                    .services()
-                    .filter(|(_, s)| s.state().is_bad())
-                    .count();
-                let text = if running == 0 {
-                    "no data sources running — add a `source` widget and pick one".to_string()
-                } else if bad > 0 {
-                    format!("{running} sources, {bad} needing attention")
-                } else {
-                    format!("{running} sources, all healthy")
-                };
-                (
-                    text,
-                    if bad > 0 {
-                        Severity::Warn
-                    } else {
-                        Severity::Info
-                    },
-                )
-            }
-            (Some(v @ ("start" | "stop" | "restart")), Some(n)) => {
-                // `start` resolves from the CONFIGURED list, because a source
-                // that failed to build has no service to restart.
-                let ok = match v {
-                    "stop" => self.supervisor.stop(n),
-                    "restart" => self.supervisor.restart(n),
-                    _ => match self.sources.iter().find(|s| s.name == n) {
-                        Some(src) => {
-                            self.supervisor.start(src.config(None, None));
-                            true
-                        }
-                        None => false,
-                    },
-                };
-                if ok {
-                    (format!("{n}: {v}"), Severity::Ok)
-                } else {
-                    (format!("no data source named `{n}`"), Severity::Warn)
-                }
-            }
-            (Some(v @ ("start" | "stop" | "restart")), None) => {
-                (format!("{v} needs a source name"), Severity::Warn)
-            }
-            (Some(other), _) => (
-                format!("unknown: `{other}` (start|stop|restart)"),
-                Severity::Warn,
-            ),
-        };
-        self.say(msg, sev);
-        self.dirty = true;
-    }
 
     fn cmd_rename(&mut self, rest: &[&str], c: &'static super::command::Command) {
         let (what, name) = match rest.first().copied() {
@@ -4842,13 +2812,7 @@ impl App {
     /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
     /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
-        self.sync_editor_focus();
         self.handle_mouse_inner(col, row);
-        self.sync_editor_focus();
-        // A click can close the editor underneath a field being typed into —
-        // SAVE does exactly that. Checked here, after the handler, because that
-        // is where the editor's state settles.
-        self.drop_orphaned_detail_edit();
     }
 
     pub(crate) fn press_float_header(&mut self, col: u16, row: u16) -> bool {
@@ -5008,83 +2972,6 @@ impl App {
         if self.modal_open() {
             return;
         }
-        if self.config_modal_open() {
-            // An OPEN dropdown first: it is drawn over the body, so its rows own
-            // their cells for as long as it is up. Tested before the tabs and
-            // buttons for the same reason the painter draws it last.
-            if self.config_picker.open {
-                if let Some(&(.., i)) = self
-                    .config_option_hits
-                    .iter()
-                    .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
-                {
-                    self.config_picker.sel = i;
-                    self.choose_config_option();
-                    self.dirty = true;
-                    return;
-                }
-            }
-            // The CONTROL that opens it. A caret that says "this opens" and does
-            // nothing when clicked is a control that lies — it was drawn with no
-            // hit box at all, so the list was reachable by `Enter` and by
-            // nothing else.
-            if let Some(r) = self.config_drop_hit {
-                if rect_contains(r, col, row) {
-                    if self.config_picker.open {
-                        self.config_picker.close();
-                    } else {
-                        self.open_config_dropdown();
-                    }
-                    self.dirty = true;
-                    return;
-                }
-            }
-            // The footer buttons first: they sit in the rail column, so a click
-            // there would otherwise be tested against the tab rows above them.
-            if let Some(&(.., which)) = self
-                .config_btn_hits
-                .iter()
-                .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
-            {
-                self.press_config_button(which);
-                return;
-            }
-            if let Some(&(.., tab)) = self
-                .config_tab_hits
-                .iter()
-                .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
-            {
-                // Clicking a rail row moves the keyboard there too: the pointer
-                // named the pane, so the arrows should walk the menu that was
-                // just touched rather than whatever was last driven.
-                self.set_config_side(super::config_modal::Side::Rail);
-                if self.config_tab() != tab {
-                    self.set_config_tab(tab);
-                    self.dirty = true;
-                }
-            }
-            // A click INSIDE the editor that hit neither a tab nor a button is
-            // absorbed, so a stray click cannot drive the pane being configured
-            // through its own config. A click OUTSIDE it falls through to the
-            // layout below: the editor is anchored to one pane, and reaching
-            // another one should not require closing it first.
-            //
-            // The rect the RENDERER used, kept from the frame — not a second
-            // computation. Recomputing it here passed `last_area` (the whole
-            // frame) where the renderer passes `body` (the frame minus the
-            // status bar and the `:` line), so a float centred by one was a row
-            // off from the float centred by the other: clicking the editor's
-            // top border fell through to the pane behind it, and for a float
-            // wider than its pane that moved the focus to a different widget
-            // than the one being configured.
-            let inside = self.config_rect.is_some_and(|r| rect_contains(r, col, row));
-            if inside {
-                return;
-            }
-            // Leaving the editor by clicking elsewhere shuts the dropdown with
-            // it — a menu floating over a pane nobody is editing is debris.
-            self.config_picker.close();
-        }
         // 1. The root tab strip.
         // From the END: strips are pushed in draw order and a nested one is drawn
         // after the strip that contains it, so the last match is the innermost.
@@ -5147,13 +3034,9 @@ impl App {
             self.last_click = None;
         }
         if rect_contains(hit.inner, col, row) {
-            self.sync_store();
             let (dx, dy) = (col - hit.inner.x, row - hit.inner.y);
-            let outcome = self
-                .store
-                .get_mut(&hit.id)
-                .map(|w| w.on_click(dx, dy, &self.snapshot));
-            self.apply_widget_effects(hit.id, outcome);
+            let (_, _) = (dx, dy);
+            let outcome: Option<()> = None;
             // A second click on the same row within the window activates it
             // (Enter) — e.g. records opens the edit form.
             let now = Instant::now();
@@ -5161,16 +3044,7 @@ impl App {
                 lid == hit.id && ldy == dy && now.duration_since(t) < DOUBLE_CLICK
             });
             if double {
-                let enter = Chord {
-                    code: crossterm::event::KeyCode::Enter,
-                    ctrl: false,
-                    alt: false,
-                };
-                let outcome = self
-                    .store
-                    .get_mut(&hit.id)
-                    .map(|w| w.on_key(enter, &self.snapshot));
-                self.apply_widget_effects(hit.id, outcome);
+                let outcome: Option<()> = None;
                 self.last_click = None;
             } else {
                 self.last_click = Some((hit.id, dy, now));
@@ -5223,32 +3097,6 @@ impl App {
             self.dirty = true;
             return;
         }
-        // Over an open editor, the wheel scrolls the EDITOR. It used to fall
-        // through to the widget underneath, so a body showing a scrollbar
-        // answered the wheel by scrolling the grid it was covering — the one
-        // control on screen the pointer was obviously aimed at did nothing.
-        // The RESPONSE pane first — it sits INSIDE the editor's rect, so
-        // testing the editor first would scroll the query box even with the
-        // pointer directly over the response's own scrollbar.
-        if let Some(r) = self.response_rect {
-            if rect_contains(r, col, row) {
-                const STEP: isize = 3;
-                self.response_scroll = self
-                    .response_scroll
-                    .saturating_add_signed(if up { -STEP } else { STEP });
-                // A deliberate scroll is not undone by the next poll: from here
-                // the pane stays where it was put until something NEW arrives.
-                self.response_seen = self.activity.revision();
-                self.dirty = true;
-                return;
-            }
-        }
-        if let Some(r) = self.config_rect {
-            if rect_contains(r, col, row) {
-                self.scroll_config(if up { -3 } else { 3 });
-                return;
-            }
-        }
         if let Some(hit) = self
             .leaf_hits
             .iter()
@@ -5256,15 +3104,7 @@ impl App {
             .copied()
             .find(|h| rect_contains(h.inner, col, row))
         {
-            self.sync_store();
-            let outcome = self
-                .store
-                .get_mut(&hit.id)
-                .map(|w| w.on_scroll(up, &self.snapshot));
-            if matches!(outcome, Some(super::widget::KeyOutcome::Consumed)) {
-                self.dirty = true;
-                return;
-            }
+            let outcome: Option<()> = None;
             // The widget did not take it — it has no grid to scroll. Scroll the
             // PANE instead, so the wheel works over every widget rather than
             // only the grid-backed ones. Without this the wheel was dead over
@@ -5281,11 +3121,8 @@ impl App {
     /// needed twenty scrolls back before it moved would read as stuck.
     fn scroll_pane(&mut self, id: u64, up: bool) {
         const STEP: usize = 3;
-        let rows = self
-            .store
-            .get(&id)
-            .map(|w| w.view(&self.snapshot).len())
-            .unwrap_or(0);
+        let rows = 0usize;
+        let _ = id;
         let height = self
             .leaf_hits
             .iter()
@@ -5305,47 +3142,8 @@ impl App {
         }
     }
 
-    /// Is the focused widget capturing free text (so it should get raw keys)?
-    fn focused_wants_raw(&self) -> bool {
-        self.focused_widget()
-            .is_some_and(|w| w.wants_raw_keys())
-    }
 
-    /// Hand a key to the focused widget; queue any effect it requests.
-    /// Returns whether the focused widget CLAIMED the key. The caller needs to
-    /// know: a key nothing wanted can still mean something to the app (Space
-    /// opens the which-key drawer), and a key the widget took must not also fire
-    /// that fallback.
-    fn route_to_widget(&mut self, chord: Chord) -> bool {
-        self.sync_store();
-        let Some(id) = self.focused_pane().map(Tile::id) else {
-            return false;
-        };
-        // Disjoint field borrows: the widget (store) and the data (snapshot).
-        let outcome = self
-            .store
-            .get_mut(&id)
-            .map(|w| w.on_key(chord, &self.snapshot));
-        let claimed = !matches!(outcome, None | Some(super::widget::KeyOutcome::Ignored));
-        self.apply_widget_effects(id, outcome);
-        claimed
-    }
 
-    /// Apply a widget's requested effects: a `SetConfig` writes the leaf `id`'s
-    /// config; everything else routes through `dispatch_request`.
-    fn apply_widget_effects(&mut self, id: u64, outcome: Option<super::widget::KeyOutcome>) {
-        if let Some(super::widget::KeyOutcome::Effect(reqs)) = outcome {
-            for req in reqs {
-                if let super::widget::Request::SetConfig { config } = req {
-                    self.set_leaf_config(id, &config);
-                    // The instance made this change and has already applied it.
-                    self.mark_configured(id);
-                } else {
-                    self.dispatch_request(req);
-                }
-            }
-        }
-    }
 
     /// Merge `config`'s keys into the leaf's widget config and persist the tree.
     /// The live widget instance already reflects the change (it mutated itself);
@@ -5383,195 +3181,16 @@ impl App {
         }
     }
 
-    /// Route a widget request: UI requests act now (open the form); I/O
-    /// requests (delete/save) queue for the run loop.
-    fn dispatch_request(&mut self, req: super::widget::Request) {
-        use super::widget::Request;
-        match req {
-            // Anything reporting its own health. Stamped on arrival, so
-            // staleness is measured from when it was last HEARD FROM rather
-            // than from what it claimed.
-            Request::Health { who, health } => {
-                self.health.insert(who, (health, Instant::now()));
-                self.dirty = true;
-            }
-            // A plugin or subsystem reporting on long-running work.
-            Request::Progress {
-                who,
-                label,
-                frac,
-                done,
-            } => {
-                if done {
-                    self.progress.remove(&who);
-                } else {
-                    self.progress_seq += 1;
-                    self.progress.insert(who, (label, frac, self.progress_seq));
-                }
-                self.dirty = true;
-            }
-            // A widget claiming the shared bottom drawer. Empty lines take it
-            // back down, so a plugin needs one request rather than two.
-            Request::Drawer { title, lines } => {
-                self.panel = if lines.is_empty() {
-                    None
-                } else {
-                    Some(super::chrome::Panel { title, lines })
-                };
-                self.dirty = true;
-            }
-            Request::New { type_name } => {
-                self.form = Some(Form::build(
-                    &self.snapshot,
-                    &type_name,
-                    None,
-                    &serde_json::Map::new(),
-                ));
-            }
-            Request::Edit { type_name, id } => {
-                let props = self
-                    .snapshot
-                    .get(&format!("/entity/of/{type_name}"))
-                    .and_then(|v| v.get("entities"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|es| {
-                        es.iter()
-                            .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id.as_str()))
-                    })
-                    .and_then(|e| e.get("props"))
-                    .and_then(|p| p.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                self.form = Some(Form::build(&self.snapshot, &type_name, Some(id), &props));
-            }
-            // Visual-mode submit: no destination action is defined yet, so
-            // surface the selection. (The custom-function wiring comes later.)
-            Request::Act {
-                source,
-                actions,
-                keys,
-                column,
-            } => {
-                self.action_menu = Some(ActionMenu {
-                    actions,
-                    sel: 0,
-                    top: 0,
-                    source,
-                    keys,
-                    column,
-                });
-                self.dirty = true;
-            }
-            Request::Submit { source, keys } => {
-                self.say(format!("submitted {} record(s) from {source}", keys.len()), Severity::Ok);
-            }
-            other => self.effects.push(other),
-        }
-    }
 
-    /// Keys while the form is open: navigate fields, edit the focused one,
-    /// Enter on Save collects + submits, Esc cancels.
-    fn form_key(&mut self, k: &KeyEvent) {
-        use crossterm::event::KeyCode;
-        let code = k.code;
-        let Some(form) = &mut self.form else { return };
-        let n = form.fields.len();
-        match code {
-            KeyCode::Esc => {
-                self.form = None;
-                return;
-            }
-            KeyCode::Up | KeyCode::BackTab => form.focus = form.focus.saturating_sub(1),
-            KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1).min(n),
-            KeyCode::Enter => {
-                if form.focus == n {
-                    // Save — route by the form's target.
-                    match form.collect() {
-                        Ok(mut props) => {
-                            let req = match &form.target {
-                                FormTarget::Entity {
-                                    type_name,
-                                    record_id,
-                                } => super::widget::Request::Save {
-                                    type_name: type_name.clone(),
-                                    record_id: record_id.clone(),
-                                    props,
-                                },
-                                FormTarget::Plugin { name } => {
-                                    // Split the synthetic `enabled` from the config.
-                                    let enabled = props
-                                        .as_object_mut()
-                                        .and_then(|o| o.remove("enabled"))
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
-                                    super::widget::Request::SavePlugin {
-                                        name: name.clone(),
-                                        enabled,
-                                        config: props,
-                                    }
-                                }
-                            };
-                            self.form = None;
-                            self.effects.push(req);
-                        }
-                        Err(e) => form.error = Some(e),
-                    }
-                    return;
-                }
-                form.focus = (form.focus + 1).min(n);
-            }
-            _ => {
-                if let Some(field) = form.fields.get_mut(form.focus) {
-                    match &mut field.input {
-                        // The component consumes what it understands and returns
-                        // false for anything else, so Tab/Enter/Esc still reach
-                        // the form's own handling above.
-                        FieldInput::Text(t) => {
-                            t.handle_key(k);
-                        }
-                        FieldInput::Bool(b) => {
-                            if matches!(code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) {
-                                *b = !*b;
-                            }
-                        }
-                        FieldInput::Choice { options, sel } => {
-                            if !options.is_empty() {
-                                match code {
-                                    KeyCode::Right => *sel = (*sel + 1) % options.len(),
-                                    KeyCode::Left => {
-                                        *sel = (*sel + options.len() - 1) % options.len()
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        FieldInput::Ref { options, sel, .. } => {
-                            if !options.is_empty() {
-                                match code {
-                                    KeyCode::Right => *sel = (*sel + 1) % options.len(),
-                                    KeyCode::Left => {
-                                        *sel = (*sel + options.len() - 1) % options.len()
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.dirty = true;
-    }
 
     /// Open the widget picker for a pending placement. Offers the built-in
     /// catalog plus a `records:<type>` entry per entity type known to the
     /// snapshot (so new schema types are instantly placeable).
     fn open_picker(&mut self, place: Place) {
-        let mut items: Vec<String> = widget::catalog().iter().map(|s| s.to_string()).collect();
-        for t in widget::entity_types(&self.snapshot) {
-            items.push(format!("table:{t}"));
-            items.push(format!("records:{t}"));
-        }
+        // EMPTY until there are views to offer. The picker itself survives —
+        // it is how a pane is filled — but what it lists comes from the view
+        // registry that replaces the widget catalog.
+        let items: Vec<String> = Vec::new();
         self.picker = Some(Picker {
             items,
             sel: 0,
@@ -5798,7 +3417,7 @@ impl App {
                 let verb = parts.next().unwrap_or(other);
                 let rest: Vec<&str> = parts.collect();
                 match super::command::resolve(verb) {
-                    Some(c) => self.run_action(c, &rest),
+                    Some(c) => self.run_command(c.name),
                     None => {
                         self.say(
                             format!("binding '{other}' names no action or command"),
@@ -5810,234 +3429,8 @@ impl App {
         }
     }
 
-    /// Start what the visible widgets need, stop what they no longer do, and
-    /// fold whatever the running drivers have produced into the snapshot.
-    ///
-    /// Returns whether anything changed, so the caller can mark the frame
-    /// dirty — the same contract as [`Fetcher::drain`](super::fetch::Fetcher::drain).
-    /// Never awaits: this runs on the render tick.
-    ///
-    /// Lifecycle is a DIFF, not a pair of start/stop calls: the wanted set is
-    /// recomputed from the tree every tick, so a source stops when the last
-    /// widget reading it closes without any `stop` being written at a call site
-    /// that could be forgotten.
-    pub fn sync_sources(&mut self) -> bool {
-        // EVERY layer. Floating the only reader of a source used to cancel it.
-        let wanted: Vec<super::source::Config> = super::fetch::needs_of(self.layer_roots())
-            .sources
-            .iter()
-            .filter_map(|need| {
-                let src = self.sources.iter().find(|s| s.name == need.name)?;
-                // The widget's own SQL and cadence win over the file's, which
-                // are defaults. Passing `None, None` here threw away everything
-                // the operator typed on the SOURCE tab.
-                Some(src.config(need.query.as_deref(), need.refresh.as_deref()))
-            })
-            .collect();
-        // One name, one service. Two panes reading the same source with
-        // different `sql` or `refresh` cannot both be honoured — the first wins
-        // — so the operator is told rather than left with a pane quietly
-        // showing another pane's query.
-        // Reported when the SET of conflicts changes, not on every tick.
-        // `sync_sources` runs once per event-loop iteration and `sync` re-reports
-        // a standing conflict each time, so writing the status here unconditionally
-        // meant any other message — "layout saved", a fetch error, a `:theme`
-        // refusal, a fired alert — was readable for exactly one frame.
-        let conflicts = self.supervisor.sync(&wanted);
-        let changed = conflicts != self.source_conflicts;
-        if changed {
-            self.source_conflicts = conflicts.clone();
-        }
-        for name in conflicts {
-            self.health.insert(
-                format!("{SOURCE_PROGRESS}{name}"),
-                (
-                    super::widget::Health::Degraded(format!(
-                        "two panes want different settings for `{name}` — the first is running"
-                    )),
-                    Instant::now(),
-                ),
-            );
-            if changed {
-                self.say(format!("`{name}`: two panes want different settings — the first is running"), Severity::Warn);
-            }
-        }
 
-        let changed = self.supervisor.drain();
-        // What each service should be reporting on the progress surface, decided
-        // from its state. Collected first because emitting goes through
-        // `dispatch_request`, which needs `&mut self` while `services()` is
-        // still borrowed.
-        let mut reports: Vec<(String, Option<String>)> = Vec::new();
-        let mut live: Vec<String> = Vec::new();
-        // The wall clock, taken ONCE for this sweep rather than per source, so
-        // everything recorded on one tick carries one time. Formatted here at
-        // the edge — `activity::Log` never calls `now()`, which is what lets a
-        // test hand it a literal and assert a frame.
-        let at = chrono::Local::now().format("%H:%M:%S").to_string();
-        let mut record: Vec<(String, Severity, super::activity::Kind, String)> = Vec::new();
-        for (name, svc) in self.supervisor.services() {
-            live.push(name.to_string());
-            // What this source has been DOING, for the SOURCE tab's log pane.
-            // `State` is one value that OVERWRITES — retry 3 replaces retry 2,
-            // and a recovery erases the failure entirely — so the transitions
-            // are kept here or they are not kept anywhere.
-            use super::source::State;
-            let (sev, kind, text) = match svc.state() {
-                State::Starting => (Severity::Info, super::activity::Kind::State, "starting".into()),
-                State::Running => (
-                    Severity::Ok,
-                    super::activity::Kind::Rows,
-                    format!("{} rows", svc.received()),
-                ),
-                State::Lagging { dropped } => (
-                    Severity::Warn,
-                    super::activity::Kind::State,
-                    format!("lagging — {dropped} rows dropped"),
-                ),
-                State::Retrying { error, attempt } => (
-                    Severity::Warn,
-                    super::activity::Kind::Error,
-                    format!("retry {attempt}: {error}"),
-                ),
-                State::Failed { error } => (
-                    Severity::Error,
-                    super::activity::Kind::Error,
-                    error.clone(),
-                ),
-                State::Stopped => (Severity::Info, super::activity::Kind::State, "stopped".into()),
-            };
-            record.push((name.to_string(), sev, kind, text));
-            // A service announces itself from spawn until it is either working
-            // or beaten. Starting a source is the one moment the console has
-            // nothing to show for it — no rows yet, no error yet — and an empty
-            // grid is exactly what a BROKEN source looks like too. The spinner
-            // is what separates "coming" from "never".
-            reports.push((
-                format!("{SOURCE_PROGRESS}{name}"),
-                source_progress(name, svc.state()),
-            ));
-            self.snapshot.set_source(
-                name,
-                super::widget::SourceView {
-                    // Cloned, not REBUILT. The service holds a normalised table,
-                    // so re-running `Table::new` here was a second pass over
-                    // every row on every frame for a guarantee that already held.
-                    table: svc.table().clone(),
-                    state: svc.state().label().to_string(),
-                    error: svc.state().error().map(str::to_string),
-                    received: svc.received(),
-                    quiet_for: svc.quiet_for().map(|d| d.as_secs()),
-                    dropped: svc.dropped(),
-                },
-            );
-        }
-        // Emit what was decided above. A service that has arrived — or that has
-        // disappeared entirely — retires its reporter, so a spinner cannot
-        // outlive the thing it was reporting on.
-        let gone: Vec<String> = self
-            .progress
-            .keys()
-            .filter(|k| k.starts_with(SOURCE_PROGRESS))
-            .filter(|k| !reports.iter().any(|(who, _)| who == *k))
-            .cloned()
-            .collect();
-        for who in gone {
-            self.dispatch_request(super::widget::Request::Progress {
-                who,
-                label: String::new(),
-                frac: None,
-                done: true,
-            });
-        }
-        // Whatever the DRIVERS said this tick — per-statement timings, a
-        // database's own error text — drained here because they are events and
-        // not state: read once, recorded once.
-        let said: Vec<(String, Severity, String)> = self
-            .supervisor
-            .services_mut()
-            .flat_map(|(name, svc)| {
-                let name = name.to_string();
-                svc.take_said()
-                    .into_iter()
-                    .map(move |(sev, text)| (name.clone(), sev, text))
-            })
-            .collect();
-        for (name, sev, text) in said {
-            self.activity
-                .record(&name, &at, sev, super::activity::Kind::Said, text);
-        }
-        // Recorded after the `services()` borrow ends. `record` folds a repeat
-        // into the line above rather than pushing one per tick, so calling this
-        // every sweep costs a comparison and not a line.
-        for (name, sev, kind, text) in record {
-            self.activity.record(&name, &at, sev, kind, text);
-        }
-        self.activity.retain(&live);
-        for (who, label) in reports {
-            let done = label.is_none();
-            self.dispatch_request(super::widget::Request::Progress {
-                who,
-                label: label.unwrap_or_default(),
-                // A driver connecting has no total to report — it takes as long
-                // as the socket takes.
-                frac: None,
-                done,
-            });
-        }
 
-        // A source that is gone must not leave its last rows on screen looking
-        // live.
-        self.snapshot.retain_sources(&live);
-        changed
-    }
-
-    /// The routes to fetch: the visible widgets' needs PLUS the always-on
-    /// safety routes (safety data is never optional).
-    pub fn data_needs(&self) -> Vec<String> {
-        // EVERY layer, for the same reason `sync_sources` does: a route-fed float
-        // dropped out of the poll set and froze on its last snapshot.
-        let mut routes = super::fetch::needs_of(self.layer_roots()).routes;
-        for r in SAFETY_ROUTES {
-            if !routes.iter().any(|x| x == r) {
-                routes.push(r.to_string());
-            }
-        }
-        // While a form with reference fields is open, fetch the target types'
-        // records so the pickers can populate.
-        if let Some(form) = &self.form {
-            for t in form.ref_targets() {
-                let route = format!("/entity/of/{t}");
-                if !routes.contains(&route) {
-                    routes.push(route);
-                }
-            }
-        }
-        routes
-    }
-
-    /// Populate an open form's reference pickers from the latest snapshot. Only
-    /// fills pickers still empty (just "— none —"), so a user's selection is
-    /// never clobbered by a later refetch.
-    fn refresh_form_refs(&mut self) {
-        let Some(form) = &mut self.form else { return };
-        for field in &mut form.fields {
-            if let FieldInput::Ref {
-                target,
-                options,
-                sel,
-            } = &mut field.input
-            {
-                if options.len() <= 1 {
-                    let fresh = ref_options(&self.snapshot, target);
-                    if fresh.len() > 1 {
-                        *options = fresh;
-                        *sel = 0;
-                    }
-                }
-            }
-        }
-    }
 
     /// Cycle the root Tabbed container's active tab (gt / gT).
     fn cycle_root_tab(&mut self, delta: i32) {
@@ -6057,23 +3450,16 @@ impl App {
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
         );
-        let safety = self.safety();
-        // The safety condition, if any. It used to own a banner across the top
-        // of the screen; it now rides in the status bar, where it OUTRANKS the
-        // ordinary message rather than queueing behind it — so it is still
-        // un-dismissable and still always on screen, just no longer stealing a
-        // row from the widgets.
-        let alarm = if !safety.kill_ok {
-            Some("⚠ KILL SWITCH TRIPPED")
-        } else if safety.live {
-            Some("⚠ LIVE BROKER ARMED")
-        } else if safety.reach == Reach::Unreachable {
-            Some("⚠ SERVER UNREACHABLE")
-        } else if safety.reach == Reach::Stale {
-            Some("⚠ DATA STALE")
-        } else {
-            None
-        };
+        // THE SAFETY ALARM IS UNWIRED, not removed.
+        //
+        // It rode in the status bar where it OUTRANKS the ordinary message
+        // rather than queueing behind it — un-dismissable and always on screen —
+        // and it read four conditions: the kill switch, an armed live broker, an
+        // unreachable server and stale data. All four came from the data layer,
+        // so there is nothing to read. The SLOT stays, and it stays outranking,
+        // because the replacement has to fill it: an alarm that queues behind an
+        // ordinary status message is an alarm nobody sees.
+        let alarm: Option<&str> = None;
         // Bottom chrome, from the outside in: the status bar is always there,
         // the `:` line appears under it, and the drawer grows upward off it.
         let [body, bar, cmd] = Layout::vertical([
@@ -6113,8 +3499,6 @@ impl App {
             .filter(|id| Some(*id) == self.selected);
         let mut cx = super::render::Ctx::new(
             self.theme,
-            &self.snapshot,
-            &mut self.store,
             &mut self.leaf_hits,
         )
         .renaming(self.focus.rename())
@@ -6318,219 +3702,9 @@ impl App {
                     self.render_picker(f);
                 }
             }
-            Layer::Form => {
-                if let Some(form) = &self.form {
-                    self.render_form(f, form);
-                }
-            }
-            Layer::Relations => {
-                if let Some(rel) = self.focus.relations() {
-                    self.render_relations(f, rel);
-                }
-            }
-            Layer::ConfigEditors => {
-                // The widget config editors: one for EVERY widget in edit mode, not just
-                // the focused one. Editing is a property of each widget, so clicking
-                // another pane moves focus without closing the editor you left — the
-                // editors stay put and the keys follow the focus.
-                //
-                // Still derived from each widget's own mode: there is no second flag
-                // that could disagree with a widget about whether it is being edited.
-                self.sync_editor_focus();
-                self.config_tab_hits.clear();
-                self.config_btn_hits.clear();
-                self.config_rect = None;
-                // The editor's INNER rects go with it. `response_rect` was
-                // written when an editor drew and never cleared, so after the
-                // editor closed the wheel over that part of the pane still
-                // scrolled the response of a box that was no longer there —
-                // dead for the rest of the session, and for a FLOATED editor
-                // the dead rectangle sat over unrelated panes.
-                self.response_rect = None;
-                // Forget the tab of anything that has stopped editing (or been closed),
-                // so a leaf id reused by a later pane cannot inherit it.
-                //
-                // Asked of the STORE, not of what was just drawn. `leaf_hits` holds only
-                // the VISIBLE leaves, so an editor on a background root tab counted as
-                // "stopped editing" and lost its tab — switch away and back and it had
-                // silently reset to SOURCE.
-                // Something to borrow for an editor with no parked picker.
-                let shut_picker = super::config_modal::Picker::default();
-                self.editors.retain(|id, _| {
-                    self.store
-                        .get(id)
-                        .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
-                });
-                let focused_id = self.focused_pane().map(Tile::id);
-                // From the hit map the render walk just built, so every editor is drawn
-                // over the pane it belongs to.
-                let panes: Vec<(u64, Rect)> = self.leaf_hits.iter().map(|h| (h.id, h.outer)).collect();
-                for (id, pane) in panes {
-                    let Some(w) = self.store.get(&id) else {
-                        continue;
-                    };
-                    if !super::grid::Grid::chrome_means_editing(w.mode()) {
-                        continue;
-            }
-            let Some(cfg) = w.config_json() else { continue };
-            // The LEAF's persisted config carries `type` and the source; the
-            // grid's live config carries the rules it owns. The editor needs
-            // BOTH — passing only the grid's half made the SOURCE tab
-            // permanently read "select data source" even when one was set.
-            let (title, mut merged) = match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
-                Some(Tile::Leaf { widget, .. }) => (
-                    widget
-                        .config
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(widget.kind.as_str())
-                        .to_string(),
-                    serde_json::Value::Object(widget.config.clone().into_iter().collect()),
-                ),
-                _ => (String::new(), serde_json::json!({})),
-            };
-            if let (Some(m), Some(live)) = (merged.as_object_mut(), cfg.as_object()) {
-                for (k, v) in live {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
-            // Only the FOCUSED editor may float — one thing can be centred, and
-            // two overlapping floats would be a window manager on top of the one
-            // the tile tree already is.
-            let focused = Some(id) == focused_id;
-            let host = if focused {
-                self.config_host
-            } else {
-                super::config_modal::Host::Inline
-            };
-            // Centred on the BODY, never the whole frame. `f.area()` includes
-            // the status bar and the `:` line — and the danger banner that
-            // rides in the bar — so a float centred on it covered the one
-            // signal nothing is allowed to obscure on a short terminal.
-            let rect = super::config_modal::host_rect(host, body, pane);
-            // Follow the selection only when it MOVED. The renderer reports the
-            // window it used back as the new offset, so following on every frame
-            // overwrote the operator's PageUp before the next draw and left the
-            // scroll keys inert.
-            let selection = w.grid().and_then(|g| g.edit_selection());
-            let follow = focused && selection.is_some() && selection != self.config_sel_seen;
-            // The MERGED action list, from the grid — which already knows its
-            // own, the defaults, and which of them this pane has switched off.
-            let actions = w.grid().map(super::grid::Grid::all_actions).unwrap_or_default();
-            // The editor's text, for the static draw. The LIVE editor is drawn
-            // by `edtui` over the query rect afterwards — see below — because
-            // its view needs `&mut` and `config_modal::render` takes a `&View`.
-            let query_text = focused
-                .then(|| self.query_edit.as_ref().map(QueryEditor::text))
-                .flatten();
-            // THIS pane's source, not the focused one's: several editors can be
-            // on screen and each shows its own log. Same two keys
-            // `focused_source` reads, so the log follows the dropdown above it.
-            let source = merged
-                .get("source")
-                .or_else(|| merged.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let view = super::config_modal::View {
-                title: &title,
-                config: &merged,
-                actions: &actions,
-                activity: self.activity.lines(source),
-                response_scroll: if focused { self.response_scroll } else { 0 },
-                // Jump to the newest entry when one has ARRIVED, and leave the
-                // offset alone otherwise — so reading back through a long
-                // response is not undone by the next poll.
-                follow_response: focused && self.activity.revision() != self.response_seen,
-                picker: if focused {
-                    &self.config_picker
-                } else {
-                    self.editors
-                        .get(&id)
-                        .map(|e| &e.picker)
-                        .unwrap_or(&shut_picker)
-                },
-                query: if focused {
-                    query_text.as_deref()
-                } else {
-                    None
-                },
-                // An unfocused editor is drawn on the rail: it is not driving
-                // anything, and showing its body lit would put two cursors on
-                // screen with no way to tell which the keys reach.
-                side: focused.then_some(self.config_side),
-                // Only the FOCUSED editor scrolls: the offset follows the keys,
-                // and the keys follow the focus.
-                scroll: if focused {
-                    self.config_scroll
-                } else {
-                    self.editors.get(&id).map(|e| e.scroll).unwrap_or(0)
-                },
-                // Where THIS widget's edit cursor is — read from the widget
-                // itself, so the row the editor marks is the row `d` deletes.
-                selection,
-                follow_selection: follow,
-                // Only the FOCUSED editor is being typed into; an unfocused
-                // one showing a live prompt line would be claiming keys it is
-                // not receiving.
-                prompt: if focused {
-                    w.grid().and_then(|g| g.prompt())
-                } else {
-                    None
-                },
-            };
-            // Each editor draws the tab IT is on, not the focused one's.
-            // The FOCUSED editor's state is live on the App; everyone else's is
-            // parked, so each draws the tab IT is on.
-            let tab = if focused {
-                self.config_tab
-            } else {
-                self.editors.get(&id).map(|e| e.tab).unwrap_or_default()
-            };
-            let hits = super::config_modal::render(f, &self.theme, tab, &view, rect);
-            // Only the focused editor's hit maps are kept: it is the one taking
-            // keys, and a click on an unfocused editor should focus its pane
-            // rather than reach into a form that is not listening.
-            if focused {
-                self.config_tab_hits = hits.tabs;
-                self.config_btn_hits = hits.buttons;
-                self.config_drop_hit = hits.dropdown;
-                self.config_option_hits = hits.options;
-                self.config_rect = Some(rect);
-                // Take back the offset the renderer actually used, so a stored
-                // one cannot point past the end of a body that got shorter.
-                self.config_scroll = hits.body_top;
-                self.response_scroll = hits.response_top;
-                self.response_rect = hits.response_rect;
-                // **The LIVE editor, over the query rect.** Drawn here rather
-                // than inside `config_modal::render` because `edtui`'s view
-                // needs `&mut` on its state and that function takes a `&View` —
-                // so the dependency stays in the app and the editor module
-                // stays free of it.
-                //
-                // It paints its own cursor, its own selection and its own mode,
-                // which is the entire reason for using it: the box was an
-                // append-only String with no cursor at all before.
-                if let (Some(rect), Some(ed)) = (hits.query_rect, self.query_edit.as_mut()) {
-                    f.render_widget(ed.view(&self.theme), rect);
-                }
-                // Followed (or not) for this content; the next change is what
-                // moves it again.
-                self.response_seen = self.activity.revision();
-                // And remember the selection this frame was drawn for, so the
-                // next one can tell "the cursor moved" from "the operator
-                // scrolled".
-                self.config_sel_seen = selection;
-            }
-        }
-            }
             Layer::Palette => {
                 if self.find.is_some() {
                     self.render_find(f, body);
-                }
-            }
-            Layer::ActionMenu => {
-                if self.action_menu.is_some() {
-                    self.render_action_menu(f, body);
                 }
             }
             Layer::Help => {
@@ -6545,75 +3719,6 @@ impl App {
         }
     }
 
-    /// The `Enter` action menu: a small float over the grid it was raised on.
-    ///
-    /// Built from the same pieces the finder and the completion popup use —
-    /// `modal_frame` for the box and `result_spans` for the rows — so a
-    /// selected row here is the same bar it is everywhere else. A fourth
-    /// list-with-a-highlight written by hand is how the console ends up with
-    /// four different ideas of what "selected" looks like.
-    fn render_action_menu(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
-        use ratatui::text::Line;
-        use ratatui::widgets::{Clear, Paragraph};
-        let Some(menu) = &self.action_menu else { return };
-
-        let what = match (&menu.column, menu.keys.len()) {
-            (Some(col), _) => format!("column {col}"),
-            (None, 1) => "1 row".to_string(),
-            (None, n) => format!("{n} rows"),
-        };
-        // Wide enough for a label and its event, bounded so it reads as a menu
-        // over the pane rather than a screen that replaced it.
-        let widest = menu
-            .actions
-            .iter()
-            .map(|a| super::text::cols(a.label()) + super::text::cols(a.event()) + 6)
-            .max()
-            .unwrap_or(20) as u16;
-        let w = widest.max(28).min(area.width.saturating_sub(4));
-        let h = (menu.actions.len() as u16 + 2)
-            .max(3)
-            .min(area.height.saturating_sub(2).max(3));
-        let rect = super::ui::centered(area, w, h);
-        f.render_widget(Clear, rect);
-        let inner = super::ui::modal_frame(f, &self.theme, rect, &format!("act on {what}"));
-        if inner.height == 0 {
-            return;
-        }
-
-        let rows = inner.height as usize;
-        let top = super::ui::window_start(menu.top, menu.sel, rows, menu.actions.len());
-        // Remembered, so the next move can shift the window rather than derive
-        // it — the difference between seeing the entries after the selection and
-        // never seeing them.
-        if let Some(m) = self.action_menu.as_mut() {
-            m.top = top;
-        }
-        let menu = self.action_menu.as_ref().expect("still open");
-        let mut lines: Vec<Line> = Vec::new();
-        for (i, a) in menu.actions.iter().enumerate().skip(top).take(rows) {
-            // The number is the shortcut, so the row states the key that picks
-            // it rather than leaving the operator to count.
-            let lead = if i < 9 {
-                format!(" {} ", i + 1)
-            } else {
-                "   ".to_string()
-            };
-            // Label and event on one row: the event is what actually gets
-            // emitted, and a menu that hid it would be asking the operator to
-            // trust a label.
-            let text = format!("{}   {}", a.label(), a.event());
-            lines.push(Line::from(super::ui::result_spans(
-                &self.theme,
-                &lead,
-                &text,
-                &[],
-                i == menu.sel,
-                inner.width as usize,
-            )));
-        }
-        f.render_widget(Paragraph::new(lines), inner);
-    }
 
     /// The find palette: a **centred float**, over the layout it searches.
     ///
@@ -6974,289 +4079,8 @@ impl App {
         );
     }
 
-    /// Keys in the relations modal: j/k pick edge, h/l pick a linked record,
-    /// a link (opens the target picker), x unlink, Esc close. An open picker
-    /// consumes navigation + Enter to link.
-    fn relations_key(&mut self, code: crossterm::event::KeyCode) {
-        use crossterm::event::KeyCode;
-        let Some(rel) = self.focus.relations_mut() else {
-            return;
-        };
-        self.dirty = true;
-        // Link sub-picker active?
-        if let Some((options, psel)) = &mut rel.picker {
-            match code {
-                KeyCode::Esc => rel.picker = None,
-                KeyCode::Char('j') | KeyCode::Down => {
-                    *psel = (*psel + 1).min(options.len().saturating_sub(1));
-                }
-                KeyCode::Char('k') | KeyCode::Up => *psel = psel.saturating_sub(1),
-                KeyCode::Enter => {
-                    if let (Some(edge), Some((to, _))) =
-                        (rel.edges.get(rel.edge_sel), options.get(*psel).cloned())
-                    {
-                        self.effects.push(super::widget::Request::Link {
-                            from: rel.record_id.clone(),
-                            edge: edge.edge.clone(),
-                            to,
-                        });
-                    }
-                    rel.picker = None;
-                }
-                _ => {}
-            }
-            return;
-        }
-        match code {
-            KeyCode::Esc => self.focus.close(Owner::Relations),
-            KeyCode::Char('j') | KeyCode::Down => {
-                rel.edge_sel = (rel.edge_sel + 1).min(rel.edges.len().saturating_sub(1));
-                rel.rel_sel = 0;
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                rel.edge_sel = rel.edge_sel.saturating_sub(1);
-                rel.rel_sel = 0;
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(e) = rel.edges.get(rel.edge_sel) {
-                    rel.rel_sel = (rel.rel_sel + 1).min(e.related.len().saturating_sub(1));
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => rel.rel_sel = rel.rel_sel.saturating_sub(1),
-            KeyCode::Char('x') => {
-                if let Some(e) = rel.edges.get(rel.edge_sel) {
-                    if let Some((to, _)) = e.related.get(rel.rel_sel).cloned() {
-                        self.effects.push(super::widget::Request::Unlink {
-                            from: rel.record_id.clone(),
-                            edge: e.edge.clone(),
-                            to,
-                        });
-                    }
-                }
-            }
-            KeyCode::Char('a') => {
-                // Open the link picker for the focused edge's target type.
-                if let Some(e) = rel.edges.get(rel.edge_sel) {
-                    let target = e.target_type.clone();
-                    let already: std::collections::HashSet<String> =
-                        e.related.iter().map(|(id, _)| id.clone()).collect();
-                    let options: Vec<(String, String)> = self
-                        .snapshot
-                        .get(&format!("/entity/of/{target}"))
-                        .and_then(|v| v.get("entities"))
-                        .and_then(|v| v.as_array())
-                        .map(|es| {
-                            es.iter()
-                                .filter_map(|ent| {
-                                    let id = ent.get("id").and_then(|v| v.as_str())?.to_string();
-                                    if already.contains(&id) {
-                                        return None;
-                                    }
-                                    Some((id, super::widget::entity_label(ent)))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // The message is said AFTER the borrow of `relations` ends —
-                    // `say` needs `&mut self`.
-                    let mut empty = false;
-                    if let Some(rel) = self.focus.relations_mut() {
-                        if options.is_empty() {
-                            empty = true;
-                        } else {
-                            rel.picker = Some((options, 0));
-                        }
-                    }
-                    if empty {
-                        self.say(format!("no '{target}' records to link"), Severity::Warn);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
-    fn render_relations(&self, f: &mut Frame, rel: &RelationsView) {
-        use ratatui::layout::Rect;
-        use ratatui::widgets::{Block, BorderType, Borders, Clear};
-        let area = f.area();
-        let w = 56u16.min(area.width.saturating_sub(4));
-        let h = (rel.edges.len() as u16 + 6).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(w)) / 2,
-            y: (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
-        f.render_widget(Clear, rect);
-        let block = Block::default()
-            .title(format!(" relations · {} ", rel.record_label))
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(self.theme.border(true))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
 
-        let mut lines: Vec<Line> = Vec::new();
-        if rel.edges.is_empty() {
-            lines.push(Line::styled(
-                "this type declares no relations",
-                self.theme.muted(),
-            ));
-        }
-        for (i, e) in rel.edges.iter().enumerate() {
-            let focused = i == rel.edge_sel;
-            let items: Vec<String> = e
-                .related
-                .iter()
-                .enumerate()
-                .map(|(j, (_, label))| {
-                    if focused && j == rel.rel_sel {
-                        format!("[{label}]")
-                    } else {
-                        label.clone()
-                    }
-                })
-                .collect();
-            let text = format!(
-                "{}{} → {} ({})",
-                if focused { "▸ " } else { "  " },
-                e.edge,
-                if items.is_empty() {
-                    "—".into()
-                } else {
-                    items.join(", ")
-                },
-                e.target_type
-            );
-            lines.push(Line::styled(
-                text,
-                if focused {
-                    self.theme.focus()
-                } else {
-                    ratatui::style::Style::default()
-                },
-            ));
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "a link · x unlink · j/k edge · h/l record · Esc",
-            self.theme.muted(),
-        ));
-        if let Some((options, psel)) = &rel.picker {
-            lines.push(Line::styled(
-                format!(
-                    "link → ◂ {} ▸ (Enter)",
-                    options.get(*psel).map(|(_, l)| l.as_str()).unwrap_or("—")
-                ),
-                self.theme.focus(),
-            ));
-        }
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn render_form(&self, f: &mut Frame, form: &Form) {
-        use ratatui::layout::Rect;
-        use ratatui::text::Span;
-        use ratatui::widgets::{Block, BorderType, Borders, Clear};
-        let area = f.area();
-        let w = 48u16.min(area.width.saturating_sub(4));
-        let h = (form.fields.len() as u16 + 5).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(w)) / 2,
-            y: (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
-        f.render_widget(Clear, rect);
-        let title = match &form.target {
-            FormTarget::Entity {
-                type_name,
-                record_id: Some(_),
-            } => format!(" edit {type_name} "),
-            FormTarget::Entity {
-                type_name,
-                record_id: None,
-            } => format!(" new {type_name} "),
-            FormTarget::Plugin { name } => format!(" plugin {name} "),
-        };
-        let block = Block::default()
-            .title(title)
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(self.theme.border(true))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
-
-        let mut lines: Vec<Line> = Vec::new();
-        for (i, field) in form.fields.iter().enumerate() {
-            let focused = i == form.focus;
-            let req = if field.required { "*" } else { " " };
-            let style = if focused {
-                self.theme.focus()
-            } else {
-                ratatui::style::Style::default()
-            };
-            // A text field draws its own caret, WHERE the caret actually is.
-            // The old code appended a bar to the end of the value, which was
-            // only ever right because the value could not be edited anywhere
-            // else.
-            if let FieldInput::Text(t) = &field.input {
-                let mut spans = vec![Span::styled(
-                    format!("{req}{:<14} ", field.label),
-                    style,
-                )];
-                spans.extend(t.spans(&self.theme, focused));
-                lines.push(Line::from(spans));
-                continue;
-            }
-            let value = match &field.input {
-                FieldInput::Text(_) => unreachable!("handled above"),
-                FieldInput::Bool(b) => (if *b { "[x]" } else { "[ ]" }).to_string(),
-                FieldInput::Choice { options, sel } => {
-                    format!(
-                        "◂ {} ▸",
-                        options.get(*sel).map(String::as_str).unwrap_or("—")
-                    )
-                }
-                FieldInput::Ref { options, sel, .. } => {
-                    format!(
-                        "◂ {} ▸",
-                        options.get(*sel).map(|(_, l)| l.as_str()).unwrap_or("—")
-                    )
-                }
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{req}{:<14} ", field.label), style),
-                Span::styled(value, style),
-            ]));
-        }
-        lines.push(Line::raw(""));
-        let save_focus = form.focus == form.fields.len();
-        lines.push(Line::styled(
-            if save_focus {
-                "[ Save ]  (Enter)"
-            } else {
-                "  Save    (↓ then Enter)"
-            },
-            if save_focus {
-                self.theme.focus()
-            } else {
-                self.theme.muted()
-            },
-        ));
-        if let Some(e) = &form.error {
-            lines.push(Line::styled(
-                format!("⚠ {e}"),
-                self.theme.status(Severity::Error),
-            ));
-        }
-        f.render_widget(Paragraph::new(lines), inner);
-    }
 
     /// The add-widget picker: a search box over the kinds that can be placed.
     ///
@@ -7361,7 +4185,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     // Before anything takes the screen: `ratatui::init()` panics without a tty,
     // and it would do so after the lock and layout below were already claimed.
     crate::term::require_terminal("the console")?;
-    let client = Client::resolve(url);
     let path = layout_path(profile);
     // A named profile's directory may not exist yet — create it so the first
     // save succeeds.
@@ -7422,29 +4245,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.keymap = super::trie::Keymap::with_mod_key(s.mod_key.token());
         // The palette and container border style are the operator's too.
         app.theme = super::theme::load(&dir);
-        // The data sources a grid can read from — built-ins unless configured.
-        let (sources, source_problems) = super::sources::load_reporting(&dir);
-        // Plus the console's OWN database, when the operator has switched it on
-        // — synthesised from `settings.toml` rather than written out in
-        // `sources.toml`, because it is the application's own store and its
-        // address is not a question the operator should have to answer. An
-        // entry they wrote under the same name wins.
-        let (sources, shadow_problems) = super::sources::with_internal(sources, &s.database);
-        app.sources = sources;
-        // On the HEALTH BOARD, not only in the status line. The status line is a
-        // single slot overwritten several times before the first draw — by the
-        // seeded-config message, by the layout note, by the read-only warning —
-        // so a problem written only there was invisible, which is the silence
-        // this diagnostic was added to end. And a COUNT, because two mistyped
-        // values reported only the last.
-        // ONE call, both lists. `set_health` replaces by key, so two calls
-        // under `config:sources` meant the second silently erased the first —
-        // a mistyped `refresh` and a shadowed placeholder cannot both be
-        // reported, and the parse diagnostics lost. That is exactly the silence
-        // the board exists to end.
-        let mut source_problems = source_problems;
-        source_problems.extend(shadow_problems);
-        report_config_problems(&mut app, "config:sources", source_problems);
         // The row actions every grid offers.
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;
@@ -7472,7 +4272,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
             app.health.insert(
                 "config:commands".into(),
                 (
-                    super::widget::Health::Degraded(format!(
+                    super::row::Health::Degraded(format!(
                         "{} description(s) name no command",
                         problems.len()
                     )),
@@ -7508,7 +4308,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
                 set_health(
                     &mut app,
                     who,
-                    super::widget::Health::Down(format!("unreadable: {e} — defaults in use")),
+                    super::row::Health::Down(format!("unreadable: {e} — defaults in use")),
                 );
             }
         }
@@ -7526,11 +4326,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.startup_health.push((
             "config:keybindings".into(),
             if problems.is_empty() {
-                super::widget::Health::Ok
+                super::row::Health::Ok
             } else if n == 0 {
-                super::widget::Health::Down(problems.join("; "))
+                super::row::Health::Down(problems.join("; "))
             } else {
-                super::widget::Health::Degraded(format!(
+                super::row::Health::Degraded(format!(
                     "{} of {} unreadable: {}",
                     problems.len(),
                     problems.len() + n,
@@ -7575,8 +4375,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
             Severity::Warn,
         );
     }
-    let mut fetcher = Fetcher::new(client.clone());
-
     // A panic in the draw/update path would otherwise leave the terminal in raw
     // mode on the alternate screen — no echo, no prompt, and the panic message
     // invisible. Restore first, then print.
@@ -7590,7 +4388,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     let mut terminal = ratatui::init();
     // Capture mouse events (tab clicks); disabled again on restore.
     let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
-    let result = event_loop(&mut terminal, &mut app, &mut fetcher, client, url);
+    let result = event_loop(&mut terminal, &mut app);
     let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
 
@@ -7612,215 +4410,43 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     result
 }
 
-fn event_loop(
-    terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    fetcher: &mut Fetcher,
-    mut client: Client,
-    url: Option<&str>,
-) -> Result<()> {
+/// The input and render loop.
+///
+/// **It has no ingress.** Every other thing this loop used to do — schedule
+/// fetches, drain them, fold data sources, run the connection reporter,
+/// reconnect a dropped server, execute the effects widgets asked for — belonged
+/// to the data layer, which was deleted rather than migrated (see
+/// `docs/planning/console-plugins.md`). What is left is the half that was
+/// always independent of where rows come from: draw when something changed,
+/// read a terminal event, route it, repeat.
+///
+/// The two rules worth keeping when the ingress returns:
+///
+/// * **Draw only when the screen would differ.** `dirty` is set in a great many
+///   places and a redraw producing a byte-identical screen is work nobody
+///   received; comparing the finished buffer is the only honest way to know,
+///   and every cheaper proxy is a guess about which of those places was right.
+/// * **An animation sets its own cadence.** `repaint_interval` is how a sliding
+///   panel asks for one. Without it the loop spun at 62Hz drawing nothing,
+///   because `dirty` was set once when the panel opened — so the panel appeared
+///   as a one-row sliver and only reached full height when an unrelated redraw
+///   happened to land.
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     let oops = super::oops;
-    let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
-    let mut last_reconnect = Instant::now();
-    let mut reconnecting = false; // showing the "reconnecting…" status
-    // Say we are trying, from the first frame. The console draws its layout
-    // immediately and the widgets are empty until the first fetch lands, so
-    // without this a cold start against a server that is slow — or not running
-    // — is indistinguishable from a console that has finished and found
-    // nothing. The reporter is a subsystem like any other and uses the same
-    // status-bar surface a plugin would.
-    let mut connect_attempt: u32 = 1;
-    app.dispatch_request(super::widget::Request::Progress {
-        who: CONNECT.into(),
-        label: format!("connecting to {}", client.host()),
-        frac: None, // no total to know: it takes as long as it takes
-        done: false,
-    });
-    let mut last_tick = Instant::now();
     // The previous frame's screen, for the wasted-redraw count.
     let mut last_screen: Option<ratatui::buffer::Buffer> = None;
     loop {
         if app.dirty {
-            app.refresh_form_refs(); // fill reference pickers from fresh data
-            app.sync_store(); // widget instances mirror the tree before drawing
-            app.update_selection(); // publish the focused record for Detail panes
             let started = Instant::now();
             let drawn = terminal.draw(|f| app.render(f)).map_err(oops)?;
-            // Did this frame CHANGE anything? `dirty` is set by a great many
-            // places, and a redraw that produces a byte-identical screen is
-            // work nobody received. Comparing the finished buffer is the only
-            // honest way to know — every cheaper proxy is a guess about which
-            // of those places was right.
             let changed = last_screen.as_ref() != Some(drawn.buffer);
             last_screen = Some(drawn.buffer.clone());
             app.perf.frame(started.elapsed(), changed);
             app.dirty = false;
         }
-        // Ask every component how it is doing, on a fixed cadence. Pulled here
-        // rather than left to each component to remember: a health check that
-        // only covers the components which implemented it never covers the ones
-        // that break.
-        if app.heartbeat_due() {
-            app.heartbeat();
-        }
-        // Advance self-updating widgets (the mock stream) on the shortest
-        // cadence any of them asked for. Costs nothing when none animates.
-        if let Some(every) = app.tick_due() {
-            if last_tick.elapsed() >= every {
-                app.tick_widgets();
-                last_tick = Instant::now();
-                // A widget that produced its own rows has new rows to evaluate,
-                // and no fetch will arrive to trigger that. Polling only after
-                // `fetcher.drain` meant the alert rules on a self-updating
-                // widget — the one kind that runs with NO server — could never
-                // fire in production, while a test calling `poll_widgets`
-                // directly said they did.
-                for req in app.poll_widgets() {
-                    app.dispatch_request(req);
-                }
-            }
-        }
-        // Schedule fetches for the visible widgets on the idle cadence.
-        if last_refresh.elapsed() >= app.refresh_every() {
-            fetcher.request(&app.data_needs());
-            last_refresh = Instant::now();
-        }
-        // The other ingress: start/stop the visible widgets' sources and fold
-        // whatever they have produced. Unlike a fetch, a source arriving proves
-        // nothing about the SERVER's reachability, so it marks the frame dirty
-        // and stops there — it must not clear a "reconnecting…" banner.
-        if app.sync_sources() {
-            app.dirty = true;
-            // Alert rules live on the widget and are evaluated by `poll`. Rows
-            // arriving from a SOURCE have to drive that too, or a grid fed by a
-            // driver — the one ingress that needs no server at all — could
-            // never fire an alert in production while a test calling
-            // `poll_widgets` directly said it could. Exactly the bug the
-            // comment below records for tick widgets, repeated for the third
-            // ingress.
-            let reqs = app.poll_widgets();
-            for r in reqs {
-                app.dispatch_request(r);
-            }
-        }
-        // Fold any completed fetches — a success proves reachability and
-        // re-renders.
-        if fetcher.drain(&mut app.snapshot) {
-            app.dirty = true;
-            let first = app.last_ok.is_none();
-            app.last_ok = Some(Instant::now());
-            // Connected. Retire the reporter — progress that never clears is
-            // worse than none, because the operator learns to ignore the row.
-            if first || reconnecting {
-                app.dispatch_request(super::widget::Request::Progress {
-                    who: CONNECT.into(),
-                    label: String::new(),
-                    frac: None,
-                    done: true,
-                });
-                connect_attempt = 1;
-            }
-            // Fresh data proves we're back — clear the sticky "reconnecting…"
-            // banner (it otherwise lingers after the server returns), but don't
-            // bury an error the operator raised during the window.
-            if reconnecting {
-                app.note("reconnected", Severity::Ok);
-                reconnecting = false;
-            }
-            // Fresh data: let widgets raise effects (grid alert rules). Route
-            // each through `dispatch_request` so an alert becomes a
-            // log/notifier effect — never a silent apply, never a silent drop.
-            let raised = app.poll_widgets();
-            for req in raised {
-                app.dispatch_request(req);
-            }
-        }
-        // A route that FAILED says so. Without this the console was silent
-        // about an authentication failure: every route 401s, `drain` reports
-        // nothing changed, and the reconnect banner below needs a previous
-        // success to fire — so a cold start with a stale token drew empty
-        // widgets and no explanation at all. Deduplicated inside the fetcher,
-        // so one dead route does not repaint the status line every poll.
-        if let Some(err) = fetcher.take_error() {
-            app.note(err, Severity::Error);
-            app.dirty = true;
-        }
-        // Reconnect: while unreachable, periodically re-resolve the client so a
-        // restarted server (with a fresh session token) is picked up, then
-        // re-fetch immediately with it.
-        let unreachable = match app.last_ok {
-            Some(t) => t.elapsed() > STALE,
-            None => app.started.elapsed() > GRACE,
-        };
-        if unreachable && last_reconnect.elapsed() >= RECONNECT {
-            client = Client::resolve(url);
-            fetcher.set_client(client.clone());
-            last_refresh = Instant::now() - REFRESH; // fetch now with the fresh client
-            last_reconnect = Instant::now();
-            // Banner only a genuine RECONNECT (we were connected before) — a
-            // slow first-ever connect isn't a reconnection. The client is still
-            // re-resolved either way so an initially-down server is retried.
-            if app.last_ok.is_some() {
-                // Not over an ERROR raised earlier in this same iteration.
-                //
-                // The route-failure write above and this one happen with no
-                // draw between them — the draw is at the top of the loop — so a
-                // 401 was replaced by "reconnecting…" before it was ever on
-                // screen. And it is deduplicated inside the fetcher, so it was
-                // never said again until that route succeeded: the operator got
-                // a spinner and no reason for it, which is the exact silence the
-                // route-failure message was added to end.
-                //
-                // The mirror write below ("reconnected") already tests this. Two
-                // hand-written precedence checks among ninety raw assignments to
-                // one slot is not a rule — see the tracked note; this is the
-                // instance, not the class.
-                app.note("reconnecting…", Severity::Warn);
-                reconnecting = true;
-            }
-            connect_attempt = connect_attempt.saturating_add(1);
-            let verb = if app.last_ok.is_some() {
-                "reconnecting"
-            } else {
-                "connecting"
-            };
-            // Compact on purpose: the label has ~30 columns and the HOST plus
-            // the attempt both have to survive. `connecting to X (try 4)`
-            // truncated the count away, which was the half that made "still
-            // trying" credible rather than "possibly wedged".
-            // The spinner says "still trying", and after CONNECT_QUIET it stops
-            // saying it.
-            //
-            // A progress bar earns its place by being temporary. One that turns
-            // for the whole time a server is down is not information — it is a
-            // moving object in the corner of the eye that the operator learns to
-            // filter out, and it takes the surface with it, so the NEXT thing
-            // to report progress is filtered out too. It also holds the repaint
-            // cadence open indefinitely.
-            //
-            // What is actually wrong does not go away with it: the health board
-            // carries the connection as `down`, and the status message still
-            // says `reconnecting…`. Those are steady state; a spinner is not.
-            let quiet = app.started.elapsed() > CONNECT_QUIET
-                && app.last_ok.is_none_or(|t| t.elapsed() > CONNECT_QUIET);
-            app.dispatch_request(super::widget::Request::Progress {
-                who: CONNECT.into(),
-                label: format!("{verb} {} #{connect_attempt}", client.host()),
-                frac: None,
-                done: quiet,
-            });
-            app.dirty = true;
-        }
         // While a panel is sliding, poll briefly so the animation advances on
         // its own; otherwise wait the full interval and stay idle.
         let wait = match app.repaint_interval() {
-            // Something is animating and asked for its own cadence. Without
-            // this the loop spun at 62Hz drawing NOTHING: `dirty` was set once
-            // when the panel opened, so it appeared as a one-row sliver and
-            // only reached full height when an unrelated redraw happened to
-            // land. The cadence comes from the animation rather than from here,
-            // so a spinner that changes six times a second does not get a
-            // sixty-times-a-second loop.
             Some(d) => {
                 app.dirty = true;
                 d
@@ -7838,7 +4464,12 @@ fn event_loop(
                     // drag is live, so ordinary motion over the console costs
                     // nothing.
                     event::MouseEventKind::Drag(event::MouseButton::Left) => {
-                        let body = app.body_rect(terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default());
+                        let body = app.body_rect(
+                            terminal
+                                .size()
+                                .map(|s| Rect::new(0, 0, s.width, s.height))
+                                .unwrap_or_default(),
+                        );
                         app.drag_float(m.column, m.row, body);
                     }
                     event::MouseEventKind::Up(event::MouseButton::Left) => app.end_drag(),
@@ -7850,334 +4481,10 @@ fn event_loop(
                 _ => {}
             }
         }
-        // `^E`: hand the screen to the operator's editor, then take it back.
-        if std::mem::take(&mut app.editor_request) {
-            edit_source_sql(app, terminal);
-        }
-        // Execute the effects widgets requested (the write path). A mutation
-        // forces an immediate refetch so the change shows.
-        for req in app.take_effects() {
-            run_effect(app, &client, req, &mut last_refresh, &mut *fetcher);
-        }
         if app.quit {
             return Ok(());
         }
     }
-}
-
-/// Perform one widget effect request (I/O lives here, not in widgets).
-fn run_effect(
-    app: &mut App,
-    client: &Client,
-    req: super::widget::Request,
-    last_refresh: &mut Instant,
-    fetcher: &mut super::fetch::Fetcher,
-) {
-    use super::widget::Request;
-    app.dirty = true;
-    match req {
-        // New/Edit open the form, Submit sets status, SetConfig writes the tree
-        // — all handled in the app, never reaching here.
-        Request::New { .. }
-        | Request::Edit { .. }
-        | Request::Submit { .. }
-        | Request::Act { .. }
-        | Request::SetConfig { .. }
-        // Claiming the drawer and reporting progress are draw-time changes,
-        // not I/O.
-        | Request::Drawer { .. }
-        | Request::Progress { .. }
-        | Request::Health { .. } => {}
-        // A fired alert routes to BOTH the console log (Notices widget) and the
-        // server notifier.
-        Request::Alert {
-            source,
-            severity,
-            message,
-        } => {
-            app.push_alert(&source, &severity, &message);
-            let _ = block_on(client.notify(&severity, &source, &message));
-        }
-        Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
-            Ok(()) => {
-                app.say(format!("deleted {id}"), Severity::Ok);
-                *last_refresh = Instant::now() - REFRESH;
-                fetcher.invalidate();
-            }
-            Err(e) => app.say(e.to_string(), Severity::Error),
-        },
-        Request::Save {
-            type_name,
-            record_id,
-            props,
-        } => {
-            let result = match &record_id {
-                Some(id) => block_on(client.update_record(id, &props)),
-                None => block_on(client.create_record(&type_name, &props)),
-            };
-            match result {
-                Ok(_) => {
-                    app.say(if record_id.is_some() {
-                            "saved"
-                        } else {
-                            "created"
-                        }
-                        .to_string(), Severity::Ok);
-                    *last_refresh = Instant::now() - REFRESH;
-                    fetcher.invalidate();
-                }
-                Err(e) => app.say(e.to_string(), Severity::Error),
-            }
-        }
-        Request::EditPlugin { name } => {
-            // Fetch the effective override, find the descriptor, open the form.
-            let over = block_on(client.fetch_route(&format!("/plugins/{name}/override")))
-                .unwrap_or(serde_json::Value::Null);
-            let descriptor = app
-                .snapshot
-                .get("/plugins")
-                .and_then(|v| v.get("plugins"))
-                .and_then(|v| v.as_array())
-                .and_then(|ps| {
-                    ps.iter()
-                        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
-                })
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            app.form = Some(Form::build_plugin(&name, &descriptor, &over));
-        }
-        Request::SavePlugin {
-            name,
-            enabled,
-            config,
-        } => {
-            let body = serde_json::json!({ "enabled": enabled, "config": config, "secrets": {} });
-            match block_on(client.put_plugin_override(&name, &body)) {
-                Ok(_) => {
-                    app.say(format!("saved plugin {name}"), Severity::Ok);
-                    *last_refresh = Instant::now() - REFRESH;
-                    fetcher.invalidate();
-                }
-                Err(e) => app.say(e.to_string(), Severity::Error),
-            }
-        }
-        Request::Relations { type_name, id } => {
-            let view = build_relations(app, client, &type_name, &id);
-            app.focus.open(Focus::Relations(view));
-        }
-        Request::Link { from, edge, to } => {
-            match block_on(client.relate(&from, &edge, &to, true)) {
-                Ok(()) => {
-                    app.say("linked", Severity::Ok);
-                    refresh_relations(app, client);
-                }
-                Err(e) => app.say(e.to_string(), Severity::Error),
-            }
-        }
-        Request::Unlink { from, edge, to } => {
-            match block_on(client.relate(&from, &edge, &to, false)) {
-                Ok(()) => {
-                    app.say("unlinked", Severity::Ok);
-                    refresh_relations(app, client);
-                }
-                Err(e) => app.say(e.to_string(), Severity::Error),
-            }
-        }
-    }
-}
-
-/// Re-fetch the related records for the open relations view (after a
-/// link/unlink), preserving the cursor.
-fn refresh_relations(app: &mut App, client: &Client) {
-    let Some(rel) = app.focus.relations() else { return };
-    let id = rel.record_id.clone();
-    let meta: Vec<(String, String)> = rel
-        .edges
-        .iter()
-        .map(|e| (e.edge.clone(), e.target_type.clone()))
-        .collect();
-    let new_edges: Vec<EdgeRow> = meta
-        .into_iter()
-        .map(|(edge, target_type)| {
-            let related = block_on(client.related(&id, &edge))
-                .ok()
-                .and_then(|v| v.get("related").and_then(|a| a.as_array()).cloned())
-                .unwrap_or_default()
-                .iter()
-                .map(|e| {
-                    (
-                        e.get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        super::widget::entity_label(e),
-                    )
-                })
-                .collect();
-            EdgeRow {
-                edge,
-                target_type,
-                related,
-            }
-        })
-        .collect();
-    if let Some(rel) = app.focus.relations_mut() {
-        let n = rel
-            .edges
-            .get(rel.edge_sel)
-            .map(|e| e.related.len())
-            .unwrap_or(0);
-        rel.edges = new_edges;
-        rel.rel_sel = rel.rel_sel.min(n.saturating_sub(1));
-    }
-}
-
-/// Build the relations view: the type's relation edges (from the schema in the
-/// snapshot) + the records linked on each (fetched now). Also pre-fetches each
-/// edge's target-type records into the snapshot so the link picker can offer
-/// them.
-fn build_relations(app: &mut App, client: &Client, type_name: &str, id: &str) -> RelationsView {
-    let defs = app
-        .snapshot
-        .get("/entity/types")
-        .and_then(|v| v.get("types"))
-        .and_then(|v| v.as_array())
-        .and_then(|ts| {
-            ts.iter()
-                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(type_name))
-        })
-        .and_then(|t| t.get("relations"))
-        .and_then(|r| r.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut edges = Vec::new();
-    for d in &defs {
-        let edge = d
-            .get("edge")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let target_type = d
-            .get("target_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let related = block_on(client.related(id, &edge))
-            .ok()
-            .and_then(|v| v.get("related").and_then(|a| a.as_array()).cloned())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| {
-                (
-                    e.get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    super::widget::entity_label(e),
-                )
-            })
-            .collect();
-        // Pre-fetch the target type's records for the link picker.
-        if let Ok(v) = block_on(client.fetch_route(&format!("/entity/of/{target_type}"))) {
-            app.snapshot.insert(format!("/entity/of/{target_type}"), v);
-        }
-        edges.push(EdgeRow {
-            edge,
-            target_type,
-            related,
-        });
-    }
-    let record_label = app
-        .snapshot
-        .get(&format!("/entity/of/{type_name}"))
-        .and_then(|v| v.get("entities"))
-        .and_then(|v| v.as_array())
-        .and_then(|es| {
-            es.iter()
-                .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id))
-        })
-        .map(super::widget::entity_label)
-        .unwrap_or_else(|| id.to_string());
-    RelationsView {
-        record_id: id.to_string(),
-        record_label,
-        edges,
-        edge_sel: 0,
-        rel_sel: 0,
-        picker: None,
-    }
-}
-
-/// Open the focused widget's source SQL in `$EDITOR`, then take the result.
-///
-/// The console gives the terminal back before spawning and re-claims it after —
-/// the mechanism `git commit` and `k9s` use. Anything less than a real editor
-/// here would mean reimplementing one inside a pane.
-///
-/// Every failure is reported to the status line and leaves the config untouched:
-/// an editor that will not start, or one that exits non-zero (`:cq`), must not
-/// silently blank an operator's query.
-fn edit_source_sql(app: &mut App, terminal: &mut ratatui::DefaultTerminal) {
-    let Some(id) = app.tree.focused_leaf().map(Tile::id) else {
-        return;
-    };
-    let before = app
-        .tree
-        .focused_leaf()
-        .and_then(|t| match t {
-            Tile::Leaf { widget, .. } => widget.config.get("sql").cloned(),
-            _ => None,
-        })
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_default();
-
-    // A `.sql` suffix is what makes the editor syntax-highlight it.
-    let path = std::env::temp_dir().join(format!("quantui-source-{id}.sql"));
-    if let Err(e) = std::fs::write(&path, &before) {
-        app.say(format!("cannot write {}: {e}", path.display()), Severity::Error);
-        return;
-    }
-
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
-    // The editor owns the terminal for the duration: leave the alternate
-    // screen and raw mode, or it draws into ours and neither is legible.
-    let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
-    ratatui::restore();
-
-    // `sh -c` so EDITOR may carry arguments ("code --wait", "nvim -c ...") —
-    // the same latitude every other tool gives it.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\"",))
-        .arg("sh")
-        .arg(&path)
-        .status();
-
-    *terminal = ratatui::init();
-    let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
-    app.dirty = true;
-
-    match status {
-        Ok(st) if st.success() => match std::fs::read_to_string(&path) {
-            Ok(after) if after != before => {
-                app.set_leaf_config(id, &serde_json::json!({ "sql": after }));
-                app.say("source query saved", Severity::Ok);
-            }
-            Ok(_) => app.say("source query unchanged", Severity::Info),
-            Err(e) => app.say(format!("cannot read it back: {e}"), Severity::Error),
-        },
-        // A non-zero exit is the editor's way of saying "discard this".
-        Ok(_) => {
-            app.say(
-                "editor exited non-zero — nothing saved",
-                Severity::Warn,
-            )
-        }
-        Err(e) => app.say(format!("cannot run {editor}: {e}"), Severity::Error),
-    }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Run a future to completion on the current runtime without blocking it (the
@@ -8198,11 +4505,11 @@ mod tests {
     /// these are: a pane that needs a server route to draw a row makes every
     /// layout test depend on a fetch.
     fn seed_health(app: &mut App) {
-        set_health(app, "widget:monitor", super::super::widget::Health::Ok);
+        set_health(app, "widget:monitor", super::super::row::Health::Ok);
         set_health(
             app,
             "server",
-            super::super::widget::Health::Degraded("slow".into()),
+            super::super::row::Health::Degraded("slow".into()),
         );
         app.publish_health();
     }
@@ -8259,11 +4566,11 @@ mod tests {
         // widgets were removed — the tests here are about the TILING, and a
         // fixture that needs a server route to draw a row is a fixture that
         // makes every one of them depend on a fetch.
-        set_health(&mut app, "widget:monitor", super::super::widget::Health::Ok);
+        set_health(&mut app, "widget:monitor", super::super::row::Health::Ok);
         set_health(
             &mut app,
             "server",
-            super::super::widget::Health::Degraded("slow".into()),
+            super::super::row::Health::Degraded("slow".into()),
         );
         app.publish_health();
         app
@@ -8876,36 +5183,6 @@ mod tests {
         assert_eq!(app.focused_sql(), "SELECT 1\nFROM t", "the edit was discarded");
     }
 
-    /// While the query box is open it OWNS the keyboard, so a letter is text
-    /// rather than a command.
-    #[test]
-    fn the_query_box_owns_its_keys() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        let _ = frame(&mut app, 100, 26);
-        app.handle_key(key(KeyCode::Char('e'), false));
-        app.set_config_tab(super::super::config_modal::Tab::Source);
-        app.handle_key(key(KeyCode::Char('e'), false));
-
-        assert_eq!(
-            app.input_owner(),
-            Owner::TextField,
-            "a config-editor text buffer owns input, whichever tab drew it"
-        );
-        // `d` is a delete on the rule tabs and a tab mnemonic elsewhere; here it
-        // is a letter.
-        app.handle_key(key(KeyCode::Char('d'), false));
-        assert_eq!(
-            app.query_edit.as_ref().map(QueryEditor::text).as_deref(),
-            Some("d"),
-            "it went into the buffer"
-        );
-        assert_eq!(
-            app.config_tab(),
-            super::super::config_modal::Tab::Source,
-            "and did not jump to the DETAIL tab"
-        );
-    }
 
 
 
@@ -13558,14 +9835,9 @@ mod tests {
                 Owner::Help => Some("help"),
                 Owner::Palette => Some("find ·"),
                 Owner::CommandLine => Some(":"),
-                Owner::Form => Some("new trader"),
-                Owner::Relations => Some("relations ·"),
                 Owner::Picker => Some("add widget ·"),
-                Owner::ActionMenu => Some("act on"),
-                Owner::Dropdown | Owner::TextField => Some("SOURCE"),
-                // Not overlays: a rename is drawn in place on the tab strip, and
-                // a widget capturing raw text draws inside its own pane.
-                Owner::Rename | Owner::WidgetRaw | Owner::None => None,
+                // Not an overlay: a rename is drawn in place on the tab strip.
+                Owner::Rename | Owner::None => None,
             }
         };
 
@@ -13593,41 +9865,6 @@ mod tests {
         assert!(checked >= 8, "only {checked} owners exercised");
     }
 
-    /// An overlay whose state is stale does not hold the keyboard hostage.
-    ///
-    /// This is the shipped freeze: `Some` in `detail_edit` with the editor shut
-    /// is reachable — clicking SAVE mid-Name routes `Esc` to the widget, which
-    /// leaves edit mode and closes the editor underneath the buffer. The owner
-    /// then swallowed every KEY and `modal_open()` swallowed every CLICK,
-    /// leaving only Ctrl-C. It was repaired by clearing the buffer; the rule is
-    /// that an owner claims the keyboard only when its layer will be drawn.
-    #[test]
-    fn a_stale_overlay_buffer_does_not_own_the_keyboard() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        let _ = frame(&mut app, 120, 30);
-
-        // A DETAIL buffer with no editor open at all.
-        app.query_edit = Some(QueryEditor::new("Ada"));
-        assert_ne!(
-            app.input_owner(),
-            Owner::TextField,
-            "nothing is drawn for it, so it does not get the keys"
-        );
-        assert!(!app.modal_open(), "nor the clicks");
-
-        // And with the editor open but on ANOTHER tab, which is one click away:
-        // the click path reaches the config rail before the modal guard.
-        app.handle_key(key(KeyCode::Char('e'), false));
-        app.set_config_tab(super::super::config_modal::Tab::Filters);
-        app.query_edit = Some(QueryEditor::new("Ada"));
-        assert_ne!(app.input_owner(), Owner::TextField, "its tab is not showing");
-
-        // On its own tab it owns input, as it should.
-        app.set_config_tab(super::super::config_modal::Tab::Source);
-        app.query_edit = Some(QueryEditor::new("Ada"));
-        assert_eq!(app.input_owner(), Owner::TextField);
-    }
 
     /// The paint order is DERIVED from the precedence order, so the two cannot
     /// disagree.
@@ -13694,46 +9931,7 @@ mod tests {
             }
             Owner::Palette => app.open_find(""),
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
-            Owner::Form => {
-                app.snapshot.insert("/entity/types", schema_snapshot());
-                app.form = Some(Form::build(
-                    &app.snapshot,
-                    "trader",
-                    None,
-                    &serde_json::Map::new(),
-                ));
-            }
-            Owner::Relations => {
-                app.focus.open(Focus::Relations(RelationsView {
-                    record_id: "r1".into(),
-                    record_label: "Ada".into(),
-                    edges: Vec::new(),
-                    edge_sel: 0,
-                    rel_sel: 0,
-                    picker: None,
-                }));
-            }
             Owner::Picker => app.open_picker(Place::Add),
-            Owner::ActionMenu => {
-                app.default_actions = vec![super::super::action::Action::parse(
-                    &serde_json::json!({"id": "copy"}),
-                )
-                .expect("an action")];
-                app.handle_key(key(KeyCode::Enter, false));
-            }
-            Owner::Dropdown => {
-                app.handle_key(key(KeyCode::Char('e'), false));
-                app.config_picker.open = true;
-            }
-            Owner::TextField => {
-                app.handle_key(key(KeyCode::Char('e'), false));
-                // On the DETAIL tab, which is where the field is drawn — the
-                // owner predicate now requires it, because a buffer whose tab is
-                // not showing is the orphan state that froze the console.
-                app.set_config_tab(super::super::config_modal::Tab::Source);
-                app.query_edit = Some(QueryEditor::new(""));
-            }
-            Owner::WidgetRaw | Owner::None => {}
         }
     }
 
@@ -15134,26 +11332,6 @@ mod tests {
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
             Owner::Palette => app.open_find(""),
             Owner::Rename => app.do_action("rename", None),
-            Owner::TextField => {
-                app.handle_key(key(KeyCode::Char('e'), false));
-                app.set_config_tab(Tab::Source);
-                app.query_edit = Some(QueryEditor::new(""));
-            }
-            Owner::Form => {
-                app.snapshot.insert("/entity/types", schema_snapshot());
-                app.dispatch_request(super::super::widget::Request::New {
-                    type_name: "trader".into(),
-                });
-            }
-            Owner::WidgetRaw => {
-                // A grid's `/` search — the surface with the least to show for
-                // itself before this.
-                let _ = app.route_to_widget(Chord {
-                    code: KeyCode::Char('/'),
-                    ctrl: false,
-                    alt: false,
-                });
-            }
             Owner::Help => app.help = true,
             Owner::Picker => app.do_action("add", None),
             _ => {}

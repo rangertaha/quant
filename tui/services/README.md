@@ -6,9 +6,12 @@ impossible because filenames are, and a service cannot be renamed into
 disagreeing with its own identity.
 
 See [docs/planning/task-manager.md](../docs/planning/task-manager.md) for the
-schema and the model. **The manager itself is not built yet** — these files are
-the reference shape it will read, and `gen.py` runs perfectly well on its own in
-the meantime:
+process model and [docs/planning/console-plugins.md](../docs/planning/console-plugins.md)
+for the wire these will eventually speak — and read
+[§Where this diverges from the plan](#where-this-diverges-from-the-plan) before
+treating anything below as the specified format. **Neither the manager nor the
+bus is built yet** — these files are the reference shape they will read, and
+`gen.py` runs perfectly well on its own in the meantime:
 
 ```sh
 python3 services/gen.py --count 1000 --seed 7 --rate 50 | head
@@ -68,10 +71,10 @@ python3 services/news.py --slant bearish --asset BTC
 **Sentiment, wording and topics are drawn together.** A score is never
 sprinkled onto a random headline: a story is chosen from a bullish, bearish or
 neutral pool and takes its score from that pool's band, so "sell-off deepens"
-can never come out tagged `+0.7`. The console's own news widget
-(`src/console/widget/news.rs`) states the reason — a mock whose columns
-contradict each other is worse than no mock, because it teaches the operator to
-distrust the column rather than the data.
+can never come out tagged `+0.7`. The console's own news widget stated the reason
+before it was deleted with the rest of the data layer, and the reason outlives
+it: a mock whose columns contradict each other is worse than no mock, because it
+teaches the operator to distrust the column rather than the data.
 
 The topic weights follow the same rule. `topic1..topic6` are a **distribution
 over six named topics summing to 1**, with the mass on what the story is
@@ -105,3 +108,43 @@ Two details worth knowing, both of which exist to catch a real bug:
   stops producing while it waits for a command it may never get looks hung.
 - **Standard library only.** A service that needs `pip install` before it starts
   is one that will be found broken on the machine where it matters.
+
+## Where this diverges from the plan
+
+`console-plugins.md` calls these two scripts the reference implementations of the
+producing side. On the four rules it states for node authors they are — stdout is
+data, stderr is diagnostics, stdlib only, seeded and printing the seed — but on
+the **envelope** they are not, and the gap is recorded here rather than papered
+over, because a reader who copies `gen.py` as a template will otherwise write a
+node that the bus cannot read.
+
+Four differences, none of them decided here:
+
+- **No `schema` line.** `console-plugins.md` §3 makes the first line a node
+  writes its schema — measurement, tags, fields, params, actions, retain — and it
+  is what the registry and the generated config form are built from. Neither
+  script emits one, and neither has a `.toml` field standing in for it.
+- **Flat records, not points.** §4's payload is
+  `{measurement, tags{}, fields{}, time}` inside an
+  `{event, source, data}` envelope. Both scripts emit a flat JSON object with the
+  tags and the fields at the same level and no envelope at all. Which of `symbol`
+  / `venue` / `class` is a **tag** (low cardinality, part of the row's identity)
+  and which is a **field** is exactly what the point model exists to state, and a
+  flat record cannot state it.
+- **`ts` is float epoch seconds.** §11's smaller open question recommends epoch
+  **nanoseconds**, with RFC 3339 accepted on input. `gen.py` writes a float;
+  `news.py` writes RFC 3339 with the offset spelled out, which is the accepted
+  form. The two scripts do not even agree with each other.
+- **stdin is plain text, not JSON.** The tables above document one-word commands
+  — `rate 200`, `only fx`, `breaking`. §3 says every inbound line is a JSON
+  object carrying an **`id`**, and that id is what lets the console attach an
+  error to the pane and the field that caused it instead of leaving it as a
+  floating log line. `task-manager.md`'s custom actions arrive as JSONL for the
+  same reason.
+
+Two ways to close it, and it is a real choice: change the scripts to speak the
+envelope, or have the manager adapt a declared "flat" encoding into points. The
+second is defensible — §9 already contemplates line protocol as an alternative
+encoding for hot topics — but it costs a second decoder and a way to declare
+which one a node uses. **Do not resolve this by editing this file.** Whichever
+way it goes, `console-plugins.md` is where it gets written down.

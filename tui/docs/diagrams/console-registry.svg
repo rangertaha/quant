@@ -1,0 +1,232 @@
+<!--
+  console-registry.svg — registration and the generated config UI.
+
+  Shows: a node's schema becoming a manifest in the registry (an upsert keyed by
+  name, split into identity / incarnation / manifest), the disk cache that keeps
+  the editor working while the node is down, the config form generated from the
+  manifest, and the pane's own saved state — choices AGAINST the manifest, held
+  in the layout file. The red loop is the error path: an invalid param is written
+  to the node's stdin and comes back as an error whose path marks the offending
+  field in the form.
+
+  Illustrates: docs/planning/console-plugins.md
+    §3 stdin/stdout and the id · §5 The registry and the generated config UI
+    (registration happens once, one schema three jobs, who validates,
+     configuring a node that is not running, manifest drift, untrusted input)
+    §6 The pane owns its state; the registry is only a lookup
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so it
+  never depends on the host page colour. Light pastel fills, dark strokes, dark
+  text. No external references, no fonts, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 780" width="100%" role="img"
+     aria-label="Registration and the generated config UI: schema to registry to disk cache to form, with the error path back from the node">
+  <title>Console registry — manifest, generated form, pane state, error path</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+      .field  { fill:#f6f8fa; stroke:#98a4b3; stroke-width:1; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-key   { font-family:sans-serif; font-size:9.5px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1180" height="780"/>
+  <rect class="frame" x="0.5" y="0.5" width="1179" height="779"/>
+
+  <text class="t-title" x="28" y="28">Console registry — a node declares itself, and the config UI is generated from the declaration</text>
+  <text class="t-sub"   x="28" y="46">console-plugins.md  §5 The registry and the generated config UI · §6 The pane owns its state · §3 the id that makes an error attachable</text>
+
+  <!-- ============ error path: node -> form (drawn first, under the boxes) ============ -->
+  <path class="edge-e" d="M144,150 V72 H940 V92"/>
+  <text class="t-mono8 t-red" x="150" y="66">error {"ref":"01J8…","code":"invalid_params","message":"unknown venue ‘kracken’","path":"params.venue"}</text>
+  <text class="t-note  t-red" x="690" y="66">the path names the offending field — marked red, in place</text>
+
+  <!-- ============ the node ============ -->
+  <text class="t-sect" x="24" y="140">THE NODE DECLARES ITSELF</text>
+
+  <rect class="node" x="24" y="150" width="240" height="120" rx="6"/>
+  <text class="t-box"   x="34" y="170">gen  ·  node (a process)</text>
+  <text class="t-mono"  x="34" y="188">services/gen.toml ⇒ name: gen</text>
+  <text class="t-note"  x="34" y="204">The file stem IS the identity. Two files</text>
+  <text class="t-note"  x="34" y="216">cannot share a path, so two live nodes</text>
+  <text class="t-note"  x="34" y="228">cannot share a name: a second claimant</text>
+  <text class="t-note"  x="34" y="240">is refused at load, by name, out loud.</text>
+  <text class="t-mono8" x="34" y="258">stdout ▶ schema (re-sendable any time)</text>
+
+  <path class="edge" d="M266,200 H336"/>
+  <text class="t-edge mid" x="301" y="194">schema</text>
+  <text class="t-note mid" x="301" y="214">= the manifest</text>
+
+  <!-- ============ the registry ============ -->
+  <text class="t-sect" x="340" y="86">THE REGISTRY</text>
+
+  <rect class="reg" x="340" y="96" width="320" height="260" rx="6"/>
+  <text class="t-box"  x="350" y="116">REGISTRY — upsert keyed by NAME</text>
+  <text class="t-note" x="350" y="132">one entry per node, never one per start</text>
+
+  <rect class="note" x="350" y="142" width="300" height="62" rx="4"/>
+  <text class="t-key"  x="358" y="158">IDENTITY — the name</text>
+  <text class="t-mono8" x="358" y="173">gen</text>
+  <text class="t-note" x="358" y="187">stable across restarts, never changes.</text>
+  <text class="t-note" x="358" y="199">This is what a pane binds to.</text>
+
+  <rect class="note" x="350" y="212" width="300" height="62" rx="4"/>
+  <text class="t-key"  x="358" y="228">INCARNATION — pid, start time, counter</text>
+  <text class="t-note" x="358" y="243">new on every start, never stable. A service</text>
+  <text class="t-note" x="358" y="255">on its fourth retry is ONE entry, not four.</text>
+  <text class="t-note" x="358" y="267">A reply from an older incarnation is discarded.</text>
+
+  <rect class="note" x="350" y="282" width="300" height="64" rx="4"/>
+  <text class="t-key"  x="358" y="298">MANIFEST — the schema</text>
+  <text class="t-mono8" x="358" y="313">version · tags · fields · params · actions · retain</text>
+  <text class="t-note" x="358" y="327">usually stable; changes when the node reshapes.</text>
+  <text class="t-note" x="358" y="339">Capped counts, capped labels, control chars stripped.</text>
+
+  <path class="edge" d="M430,358 V396"/>
+  <text class="t-edge" x="436" y="374">written on receipt</text>
+  <path class="edge" d="M570,396 V360"/>
+  <text class="t-edge end" x="564" y="390">read when the node is down</text>
+
+  <!-- ============ disk cache ============ -->
+  <rect class="disk" x="340" y="398" width="320" height="94" rx="6"/>
+  <text class="t-box"   x="350" y="418">DISK CACHE</text>
+  <text class="t-mono8" x="350" y="434">&lt;config&gt;/registry/gen.json</text>
+  <text class="t-note"  x="350" y="450">The editor reads the cache when the node is not</text>
+  <text class="t-note"  x="350" y="462">running, and says so — otherwise the config of the</text>
+  <text class="t-note"  x="350" y="474">thing that will not start is the one config you</text>
+  <text class="t-note"  x="350" y="486">cannot fix. Discovery cache, as kubectl and MCP hosts do.</text>
+
+  <!-- ============ the generated form ============ -->
+  <text class="t-sect" x="720" y="86">THE GENERATED CONFIG FORM</text>
+
+  <rect class="reg" x="720" y="96" width="430" height="340" rx="6"/>
+  <text class="t-box"  x="730" y="116">FORM — built from the manifest, zero Rust per node</text>
+  <text class="t-note" x="730" y="132">One schema, three jobs: it generates the form, validates what the</text>
+  <text class="t-note" x="730" y="144">console sends, and explains what comes back.</text>
+
+  <rect class="err" x="730" y="152" width="410" height="46" rx="3"/>
+  <text class="t-mono"  x="738" y="170">venue    [ kracken ]</text>
+  <text class="t-note t-red" x="900" y="170">marked in place, by path</text>
+  <text class="t-mono8 t-red" x="738" y="186">unknown venue ‘kracken’   ·   path: params.venue</text>
+
+  <rect class="field" x="730" y="206" width="410" height="34" rx="3"/>
+  <text class="t-mono" x="738" y="224">venue    [ XCME ▾ ]</text>
+  <text class="t-note" x="900" y="224">enum ⇒ a picker: invalid input is unrepresentable</text>
+
+  <rect class="field" x="730" y="248" width="410" height="34" rx="3"/>
+  <text class="t-mono" x="738" y="266">query    [ SELECT … ]</text>
+  <text class="t-note" x="900" y="266">query param ⇒ the existing edtui box</text>
+
+  <rect class="field" x="730" y="290" width="410" height="46" rx="3"/>
+  <text class="t-mono" x="738" y="308">fields   ☑ last  ☑ bid  ☐ size</text>
+  <text class="t-note" x="738" y="326">a checkbox list from tags[] + fields[] — the ORDER and visibility are the pane's</text>
+
+  <rect class="field" x="730" y="344" width="410" height="34" rx="3"/>
+  <text class="t-mono" x="738" y="362">actions  ☑ resubscribe</text>
+  <text class="t-note" x="940" y="362">ids namespaced by node</text>
+
+  <rect class="field" x="730" y="386" width="410" height="42" rx="3"/>
+  <text class="t-mono" x="738" y="404" text-decoration="line-through">sample_ms  [ 250 ]</text>
+  <text class="t-note" x="940" y="404">never deleted behind your back</text>
+  <text class="t-note" x="738" y="420">kept verbatim, struck through — no longer offered by gen@2</text>
+
+  <path class="edge" d="M662,200 H716"/>
+  <text class="t-edge mid" x="689" y="194">generates</text>
+
+  <!-- ============ pane state ============ -->
+  <text class="t-sect" x="720" y="470">THE PANE'S OWN SAVED STATE</text>
+
+  <rect class="pane" x="720" y="480" width="430" height="150" rx="6"/>
+  <text class="t-box"   x="730" y="500">PANE STATE — held in the layout file</text>
+  <text class="t-note"  x="730" y="516">choices AGAINST the manifest, never the manifest itself:</text>
+  <text class="t-mono8" x="730" y="532">node:    gen          (by NAME, not pid, not index)</text>
+  <text class="t-mono8" x="730" y="546">topic:   gen.quote</text>
+  <text class="t-mono8" x="730" y="560">visible: [symbol, venue, last, bid] + order</text>
+  <text class="t-mono8" x="730" y="574">params:  {venue: XCME}    actions: [resubscribe]</text>
+  <text class="t-mono8" x="730" y="588">filters · alerts · sort · view: grid</text>
+  <text class="t-note"  x="730" y="606">Because the binding is a NAME, the pane's state survives a restart, a</text>
+  <text class="t-note"  x="730" y="618">reshape, a failure, and a node that vanishes entirely.</text>
+
+  <path class="edge" d="M800,438 V476"/>
+  <text class="t-edge" x="806" y="460">choices written back</text>
+  <path class="edge" d="M1060,476 V440"/>
+  <text class="t-edge end" x="1054" y="460">saved state seeds the form</text>
+
+  <!-- ============ the write path ============ -->
+  <path class="edge" d="M720,410 H700 V676 H144 V276"/>
+  <text class="t-mono8" x="200" y="670">config.set {"id":"01J8…","venue":"kracken"}  ▶  node stdin</text>
+  <text class="t-note"  x="200" y="694">every inbound line carries an id — that is what makes the error above attachable to a pane and a field</text>
+
+  <!-- ============ who validates ============ -->
+  <rect class="note" x="200" y="522" width="480" height="134" rx="6"/>
+  <text class="t-box"  x="210" y="542">WHO VALIDATES — both, and they catch different things</text>
+  <text class="t-note" x="210" y="560">1 · The console validates before writing. It generated the form from the manifest,</text>
+  <text class="t-note" x="210" y="573">so most invalid input is unrepresentable: an enum is a picker, a number is a</text>
+  <text class="t-note" x="210" y="586">number field. Fail fast, in the UI, before a byte goes down the pipe.</text>
+  <text class="t-note" x="210" y="604">2 · The node validates and errors. It is the authority on its own input — a console</text>
+  <text class="t-note" x="210" y="617">built against version 1 will eventually write to a node running version 2 — and</text>
+  <text class="t-note" x="210" y="630">its error is authoritative, so it is always surfaced.</text>
+  <text class="t-note" x="210" y="648">The manifest is UNTRUSTED INPUT: it is a third-party process telling the console what UI to build.</text>
+
+  <!-- ============ legend ============ -->
+  <text class="t-sect" x="28" y="714">LEGEND — the same colours, box style and arrowhead are used in all four diagrams</text>
+
+  <rect class="node" x="30"  y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="734">node (a process)</text>
+  <rect class="bus"  x="140" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="160" y="734">bus / host</text>
+  <rect class="data" x="225" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="245" y="734">point · series · Table</text>
+  <rect class="pane" x="364" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="384" y="734">pane + view</text>
+  <rect class="mw"   x="454" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="474" y="734">middleware / manager</text>
+  <rect class="reg"  x="590" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="610" y="734">registry · manifest · form</text>
+  <rect class="disk" x="740" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="760" y="734">on-disk cache / layout file</text>
+  <rect class="err"  x="892" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="912" y="734">error / refusal path</text>
+  <rect class="note" x="1014" y="724" width="14" height="12" rx="2"/>
+  <text class="t-note" x="1034" y="734">note</text>
+
+  <text class="t-note" x="28" y="756">Red = the error path. Dashed outline = state on disk. The manifest belongs to the node; the choices against it belong to the pane; neither is written in Rust.</text>
+</svg>

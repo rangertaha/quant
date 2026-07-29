@@ -1,0 +1,269 @@
+<!--
+  console-node-lifecycle.svg — the life of one node.
+
+  Shows: spawn, the schema-on-start handshake and its deadline, the state machine
+  (Starting / Running / Lagging / Retrying / Failed / Stopped), where the three
+  health signals attach (observed, declared, probed) and how they fold into one
+  verdict, and the single difference between the two node kinds: a task that
+  terminates is a RESULT, a service that terminates is a FAULT.
+
+  Illustrates: docs/planning/console-plugins.md
+    §2 The model · §5 Health is three signals and one verdict · §6 A missing node
+    is an error on the pane · §10 build order step 3
+  (the state machine names come from console::source::Supervisor, via task-manager.md)
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so it
+  never depends on the host page colour. Light pastel fills, dark strokes, dark
+  text. No external references, no fonts, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 760" width="100%" role="img"
+     aria-label="A node's lifecycle: spawn, schema handshake, state machine, health signals and termination semantics">
+  <title>Console node lifecycle — spawn, schema, states, health</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .pill-ok   { fill:#c8ecd9; stroke:#1a7a52; stroke-width:1.8; }
+      .pill-warn { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.8; }
+      .pill-bad  { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.8; }
+      .pill-idle { fill:#dfe4ea; stroke:#586475; stroke-width:1.8; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-pill  { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b;
+                 text-anchor:middle; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1120" height="760"/>
+  <rect class="frame" x="0.5" y="0.5" width="1119" height="759"/>
+
+  <text class="t-title" x="28" y="30">Console node lifecycle — spawn, the schema handshake, the state machine, health</text>
+  <text class="t-sub"   x="28" y="48">console-plugins.md  §2 The model · §5 Health is three signals and one verdict · §6 A missing node is an error on the pane</text>
+
+  <!-- ============ 1 · spawn ============ -->
+  <text class="t-sect" x="28" y="74">1 · SPAWN AND THE SCHEMA HANDSHAKE</text>
+
+  <rect class="mw" x="24" y="86" width="210" height="62" rx="6"/>
+  <text class="t-box"  x="34" y="106">manager / supervisor</text>
+  <text class="t-note" x="34" y="122">owns spawn, pipes, framing, backoff,</text>
+  <text class="t-note" x="34" y="135">cancellation and the state machine</text>
+
+  <rect class="note" x="274" y="86" width="230" height="62" rx="6"/>
+  <text class="t-box"  x="284" y="106">spawn(argv[])</text>
+  <text class="t-note" x="284" y="122">no shell — argv is an array (§12).</text>
+  <text class="t-note" x="284" y="135">pipes: stdin · stdout · stderr</text>
+
+  <rect class="node" x="544" y="86" width="230" height="62" rx="6"/>
+  <text class="t-box"  x="554" y="106">child process</text>
+  <text class="t-note" x="554" y="122">any language; its language is its</text>
+  <text class="t-note" x="554" y="135">own business. stderr = diagnostics</text>
+
+  <rect class="data" x="814" y="86" width="282" height="62" rx="6"/>
+  <text class="t-box"  x="824" y="106">first stdout line = schema</text>
+  <text class="t-note" x="824" y="122">must arrive within schema_deadline.</text>
+  <text class="t-note" x="824" y="135">It may be re-sent at any time later.</text>
+
+  <path class="edge" d="M236,117 H270"/>
+  <text class="t-note mid" x="253" y="132">spawn</text>
+  <path class="edge" d="M506,117 H540"/>
+  <text class="t-note mid" x="523" y="132">argv</text>
+  <path class="edge" d="M776,117 H810"/>
+  <text class="t-note mid" x="793" y="132">stdout</text>
+
+  <path class="edge-d" d="M955,150 V166 H145 V254"/>
+  <text class="t-edge mid" x="600" y="160">the deadline is the first transition: schema in time ⇒ Running, otherwise the start is a failure and goes to backoff</text>
+
+  <!-- ============ 2 · state machine ============ -->
+  <text class="t-sect" x="28" y="196">2 · THE STATE MACHINE (per incarnation — it resets on restart)</text>
+
+  <rect class="pill-idle" x="90"  y="258" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="145" y="280">Starting</text>
+  <rect class="pill-ok"   x="330" y="258" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="385" y="280">Running</text>
+  <rect class="pill-warn" x="540" y="258" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="595" y="280">Lagging</text>
+  <rect class="pill-warn" x="90"  y="358" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="145" y="380">Retrying</text>
+  <rect class="pill-bad"  x="90"  y="448" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="145" y="470">Failed</text>
+  <rect class="pill-idle" x="540" y="358" width="110" height="34" rx="17"/>
+  <text class="t-pill" x="595" y="380">Stopped</text>
+
+  <!-- Starting -> Running -->
+  <path class="edge" d="M202,275 H326"/>
+  <text class="t-edge mid" x="264" y="269">schema in time</text>
+
+  <!-- Starting -> Retrying -->
+  <path class="edge" d="M160,292 V354"/>
+  <text class="t-edge" x="167" y="322">no schema before the deadline</text>
+
+  <!-- Retrying -> Starting -->
+  <path class="edge" d="M120,358 V296"/>
+  <text class="t-edge end" x="112" y="312">backoff:</text>
+  <text class="t-edge end" x="112" y="324">exponential,</text>
+  <text class="t-edge end" x="112" y="336">capped and</text>
+  <text class="t-edge end" x="112" y="348">jittered</text>
+
+  <!-- Running -> Retrying (fault) -->
+  <path class="edge" d="M385,292 V375 H204"/>
+  <text class="t-edge" x="212" y="369">service exit ⇒ FAULT</text>
+  <text class="t-note" x="212" y="388">a failed probe arrives here</text>
+  <text class="t-note" x="212" y="400">too, through the same backoff</text>
+  <text class="t-note" x="212" y="412">— never on its own schedule</text>
+
+  <!-- Retrying -> Failed -->
+  <path class="edge" d="M145,392 V444"/>
+  <text class="t-edge" x="152" y="424">consecutive failures exceed the cap</text>
+
+  <!-- Failed -> Starting (operator) -->
+  <path class="edge" d="M90,465 H48 V275 H86"/>
+  <text class="t-edge" x="30" y="392" transform="rotate(-90 30 392)">operator restart</text>
+
+  <!-- Running <-> Lagging -->
+  <path class="edge" d="M442,268 H536"/>
+  <text class="t-edge mid" x="489" y="262">drops · quiet_for</text>
+  <path class="edge" d="M538,286 H444"/>
+  <text class="t-edge mid" x="489" y="304">recovers</text>
+
+  <!-- Running -> Stopped -->
+  <path class="edge" d="M410,292 V375 H536"/>
+  <text class="t-edge" x="418" y="369">stop · task exit 0</text>
+  <text class="t-note" x="540" y="412">Stopped is terminal until an</text>
+  <text class="t-note" x="540" y="424">operator starts it again.</text>
+
+  <rect class="note" x="24" y="494" width="660" height="24" rx="4"/>
+  <text class="t-note" x="34" y="510">stopped and running-but-quiet must never render alike — a blank pane is indistinguishable from a node that works and is quiet.</text>
+
+  <!-- ============ 3 · health ============ -->
+  <text class="t-sect" x="700" y="196">3 · THREE HEALTH SIGNALS, ONE VERDICT</text>
+
+  <rect class="mw" x="700" y="212" width="240" height="86" rx="6"/>
+  <text class="t-box"  x="710" y="230">OBSERVED</text>
+  <text class="t-note" x="710" y="245">source: the manager</text>
+  <text class="t-mono8" x="710" y="260">alive · exit status · points/sec</text>
+  <text class="t-mono8" x="710" y="273">quiet_for · dropped</text>
+  <text class="t-note" x="710" y="290">catches: crashed, wedged, silent, lagging</text>
+
+  <rect class="node" x="700" y="312" width="240" height="72" rx="6"/>
+  <text class="t-box"  x="710" y="330">DECLARED</text>
+  <text class="t-note" x="710" y="345">source: the node emits health</text>
+  <text class="t-note" x="710" y="360">things only it knows — my upstream</text>
+  <text class="t-note" x="710" y="373">is down. Degraded at most, never Ok.</text>
+
+  <rect class="bus" x="700" y="398" width="240" height="86" rx="6"/>
+  <text class="t-box"  x="710" y="416">PROBED</text>
+  <text class="t-note" x="710" y="431">source: the console writes</text>
+  <text class="t-mono8" x="710" y="446">{"event":"ping","id":"01J8…"}</text>
+  <text class="t-note" x="710" y="461">and expects a reply within a deadline</text>
+  <text class="t-note" x="710" y="476">catches: alive, not crashed, deadlocked</text>
+
+  <rect class="data" x="980" y="290" width="116" height="150" rx="6"/>
+  <text class="t-box"  x="990" y="310">Health</text>
+  <text class="t-note" x="990" y="325">one verdict</text>
+  <rect class="pill-ok"   x="990" y="334" width="96" height="22" rx="11"/>
+  <text class="t-mono mid" x="1038" y="349">Ok</text>
+  <rect class="pill-warn" x="990" y="362" width="96" height="22" rx="11"/>
+  <text class="t-mono mid" x="1038" y="377">Degraded(why)</text>
+  <rect class="pill-bad"  x="990" y="390" width="96" height="22" rx="11"/>
+  <text class="t-mono mid" x="1038" y="405">Down(why)</text>
+  <text class="t-note" x="990" y="423">rank() is the single</text>
+  <text class="t-note" x="990" y="435">ordering, everywhere</text>
+
+  <path class="edge" d="M942,255 L976,352"/>
+  <path class="edge" d="M942,348 L976,364"/>
+  <path class="edge" d="M942,441 L976,382"/>
+
+  <text class="t-note" x="700" y="500">Observed beats declared: a node cannot talk its way into Ok — saying is not being.</text>
+  <text class="t-note" x="700" y="513">Health is per incarnation. A reply whose ref belongs to a previous incarnation is</text>
+  <text class="t-note" x="700" y="526">discarded rather than shown: the process that would have answered it is gone.</text>
+
+  <!-- ============ 4 · termination ============ -->
+  <text class="t-sect" x="28" y="540">4 · WHAT TERMINATION MEANS — the only real difference between the two node kinds</text>
+
+  <rect class="data" x="24" y="552" width="320" height="126" rx="6"/>
+  <text class="t-box"  x="34" y="572">TASK exits  ⇒  RESULT</text>
+  <text class="t-note" x="34" y="590">The exit status is the answer; a task can be</text>
+  <text class="t-note" x="34" y="603">depended on by another node.</text>
+  <text class="t-note" x="34" y="619">Rows already published are KEPT — they are</text>
+  <text class="t-note" x="34" y="632">real data. State ▶ Stopped.</text>
+  <text class="t-mono8" x="34" y="650">pane: "gen: finished — data is not live"</text>
+  <text class="t-note" x="34" y="668">never blank, never the same as a live feed</text>
+
+  <rect class="err" x="364" y="552" width="320" height="126" rx="6"/>
+  <text class="t-box"  x="374" y="572">SERVICE exits  ⇒  FAULT</text>
+  <text class="t-note" x="374" y="590">Any exit is a fault, whatever the status:</text>
+  <text class="t-note" x="374" y="603">a service has no natural end.</text>
+  <text class="t-note" x="374" y="619">State ▶ Retrying, through the shared backoff.</text>
+  <text class="t-note" x="374" y="632">The consecutive-failure count resets on success.</text>
+  <text class="t-mono8" x="374" y="650">health: Down(why) for this incarnation</text>
+  <text class="t-note" x="374" y="668">a restart is the SAME registry entry, new incarnation</text>
+
+  <rect class="note" x="704" y="552" width="392" height="126" rx="6"/>
+  <text class="t-box"  x="714" y="572">ONE NODE TYPE, ONE POLICY FIELD</text>
+  <text class="t-note" x="714" y="590">Spawn, pipes, framing, backoff, cancellation, the state</text>
+  <text class="t-note" x="714" y="603">machine and the widget that shows them are all shared.</text>
+  <text class="t-note" x="714" y="619">A pane does not care which kind it is bound to: it</text>
+  <text class="t-note" x="714" y="632">subscribes to a topic, and the node behind it may run</text>
+  <text class="t-note" x="714" y="645">for a week or for four seconds.</text>
+  <text class="t-note" x="714" y="663">That is the whole difference — everything else is one path.</text>
+
+  <!-- ============ legend ============ -->
+  <text class="t-sect" x="28" y="702">LEGEND — the same colours, box style and arrowhead are used in all four diagrams</text>
+
+  <rect class="node" x="30"  y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="722">node (a process)</text>
+  <rect class="bus"  x="140" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="160" y="722">bus / host</text>
+  <rect class="data" x="225" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="245" y="722">point · series · Table</text>
+  <rect class="pane" x="364" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="384" y="722">pane + view</text>
+  <rect class="mw"   x="454" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="474" y="722">middleware / manager</text>
+  <rect class="reg"  x="590" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="610" y="722">registry · manifest · form</text>
+  <rect class="disk" x="740" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="760" y="722">on-disk cache / layout file</text>
+  <rect class="err"  x="892" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="912" y="722">error / refusal path</text>
+  <rect class="note" x="1014" y="712" width="14" height="12" rx="2"/>
+  <text class="t-note" x="1034" y="722">note</text>
+
+  <text class="t-note" x="28" y="742">State pills: green = healthy · amber = transient or degraded · red = failed · grey = idle or terminal. Solid arrow = a transition; dashed = a derived relation.</text>
+</svg>

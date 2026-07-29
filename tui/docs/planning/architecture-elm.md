@@ -1,16 +1,55 @@
 # The console, as an Elm architecture
 
+> ## Status: partly superseded, and kept on purpose
+>
+> **Still live.** The loop itself — `update` is pure, `view` does not mutate, all
+> state is one Model, effects are data — and the `Focus`/`FocusStack` work under
+> §Model, which `tiling.rs` cites by name at the two places it has migrated an
+> owner. `middleware.rs` cites §Middleware as the trait it implements at the
+> event seam. Migration steps 1–4 and 6 are the parts being built, and the reason
+> is unchanged: each removes a class of bug this codebase has actually shipped.
+> Do not delete this document while those citations exist.
+>
+> **Dead vocabulary.** Everything this document names from the data layer has
+> been deleted rather than migrated (`docs/architecture.md` §3): `Snapshot`,
+> `Request`, the `Widget` trait, `fetch.rs` and its `Route`s, the `DataSource`
+> drivers, `widget/mod.rs` and the doc comment quoted at the top of §Why this
+> shape. Read those names as *the shape that used to fill this slot*, not as
+> types to write against.
+>
+> **Superseded by `console-plugins.md`.** That document, not this one, is the
+> source of truth for anything that produces rows:
+>
+> | Here | There |
+> |---|---|
+> | `Model.data: Snapshot` | one bus with retained series, one materialised `Table` per topic |
+> | `Msg::Fetched(Route, …)` / `Msg::Source(SourceId, …)` | points arriving on a topic subscription |
+> | `Component` as the data-source extension point | a node: a file and a process, declaring its own schema |
+> | `Feature`'s `config(&self) -> ConfigFile` | a manifest, and a config form generated from it |
+> | widgets as `Component`s in a build-time registry | `View` (4 methods) + one concrete `Pane` |
+>
+> The one substantive disagreement, worth naming rather than smoothing over:
+> **`console-plugins.md` §9 says the bus must never trigger a redraw**, and it
+> owns that decision. §Performance below reaches the same conclusion by a
+> different route ("render only on change", "single-writer data"), so they agree
+> in effect — but the cadence rule lives there.
+>
+> **Already corrected in place.** §Model's flat one-slot `Focus` is wrong and the
+> inline correction below says so; overlays stack. That correction is the
+> document's most load-bearing paragraph and it came out of building the thing.
+
 A target architecture for `quant-tui`: one unidirectional data flow, effects as
 data, and extension points that are types rather than edits. Written to be built
 toward incrementally — every step below leaves the crate green.
 
 ## Why this shape, for this program
 
-The console is already half an Elm architecture and says so: `widget/mod.rs`
-opens with *"TEA at the leaf: pure `view` over a `Snapshot`, `on_key`/`on_click`
+The console was already half an Elm architecture and said so: `widget/mod.rs`
+opened with *"TEA at the leaf: pure `view` over a `Snapshot`, `on_key`/`on_click`
 returning effect `Request`s, no I/O, no drawing."* That instinct is why widgets
-are cheap to add and cheap to test — a `view()` is a pure function of the
-snapshot, so a test hands it data and reads back rows.
+were cheap to add and cheap to test — a `view()` was a pure function of the
+snapshot, so a test handed it data and read back rows. That module has since been
+deleted; the instinct is what this document is finishing.
 
 The App around them is the opposite: ~6,700 lines holding ~30 mutable fields,
 where input ownership was until recently implied by the ORDER of twenty `if`
@@ -119,6 +158,12 @@ pub enum Msg {
 }
 ```
 
+> **Two of these variants no longer name anything.** `Fetched(Route, …)` and
+> `Source(SourceId, …)` were the two ingress paths, and having two was one of the
+> three reasons the data layer was deleted. Their replacement is a single arm
+> carrying a point on a topic — see `console-plugins.md` §2. The rest of the
+> enum, and the argument below it, are unaffected.
+
 The one Rust-specific friction: **Elm's `Msg` is an open union, Rust enums are
 closed.** A plugin cannot add a variant. Three options, and the third is right:
 
@@ -155,7 +200,9 @@ no process to kill and no terminal to restore.
 ## Subscriptions — where the services live
 
 Elm's subscriptions are "what this Model wants to be told about, given its
-current state". That is exactly the data-source supervisor:
+current state". That was exactly the data-source supervisor, and it is exactly
+the node manager that replaces it — the mechanism survives the vocabulary
+change, which is the reason this section is still here:
 
 ```rust
 fn subscriptions(m: &Model) -> Vec<Sub> {
@@ -233,13 +280,21 @@ means writing one type and registering it.
 
 | Point | Registers | Status |
 |---|---|---|
-| Widget | `Component` + kind | ✅ built-ins |
-| Data source | `Component` with `subscriptions` | planned |
-| Command | entry in `command::ALL` | planned |
-| Theme / keys | data, not code | ✅ |
+| Widget | `Component` + kind | deleted; becomes `View` + `Pane` |
+| Data source | `Component` with `subscriptions` | superseded — a node, not a Rust type |
+| Command | entry in `command::ALL` | built |
+| Theme / keys | data, not code | built |
 
 One registry, keyed by kind, populated at build time. Every entry is a
 `Component`; nothing else in the core knows the difference.
+
+> **The two middle rows did not survive contact.** A build-time registry keyed by
+> kind is exactly what made every new feed a recompile — the argument
+> `console-plugins.md` §1 opens with. Registration there happens at *runtime*,
+> from a manifest a process declares about itself, and the registry's key is a
+> name rather than a Rust type. The `Component` shape is still the right one for
+> the console's own parts (chrome, the palette, the drawer); it is the wrong one
+> for a data feed.
 
 ## Middleware — extending the loop itself
 
@@ -278,7 +333,7 @@ middleware wearing other clothes:
 | Today | As middleware |
 |---|---|
 | `dirty = true` at the top of `handle_key` | a `Damage` layer marking the model dirty only when `update` changed it |
-| the access log in the mock | a `Trace` layer recording every `(Msg, Cmd)` |
+| the access log the mock server kept (removed with it) | a `Trace` layer recording every `(Msg, Cmd)` |
 | `pending` key-sequence state threaded through the trie | a `Chords` layer that swallows prefixes and emits the resolved action |
 | the `read_only` check repeated at each write | a `Guard` layer refusing write `Cmd`s in one place |
 
@@ -346,7 +401,10 @@ the core is edited to add one.
 pub trait Feature {
     fn name(&self) -> &str;
 
-    /// Config file under `console/plugins/<name>.json`, seeded on first run.
+    /// Config file under `console/plugins/<name>.toml`, seeded on first run.
+    /// (For an out-of-process NODE this is not a Rust method at all — it is the
+    /// node's declared manifest; see `console-plugins.md` §5. This stays for a
+    /// feature written IN the console, which still needs a file on disk.)
     fn config(&self) -> Option<ConfigFile> { None }
 
     fn components(&self) -> Vec<Registration> { Vec::new() }   // widgets, sources
@@ -365,7 +423,7 @@ impl Feature for Recorder {
     fn name(&self) -> &str { "recorder" }
 
     fn config(&self) -> Option<ConfigFile> {
-        Some(ConfigFile::json(r#"{ "keep_sessions": 20 }"#))
+        Some(ConfigFile::toml("# how many sessions to keep\nkeep_sessions = 20\n"))
     }
 
     // The whole feature: a layer that sees every message.
@@ -400,8 +458,8 @@ does not get to *become* the console.
   core/        Model, Msg, Cmd, update, view — PURE. No tokio, no reqwest, no fs.
   middleware/  layers wrapping update: trace, guard, chords, metrics.
   runtime/     executes Cmd, runs subscriptions, owns the terminal and the clock.
-  components/  widgets, editor, chrome — Components over core types.
-  plugins/     sources — Components, registered.
+  components/  panes, chrome — Components over core types.
+  plugins/     nodes — processes on the wire, not linked code.
 ```
 
 `core` compiling without `tokio` is the enforceable version of "the update
@@ -419,17 +477,22 @@ Purity you can `cargo tree` is purity that survives.
    The dispatch already exists; this names it.
 4. **Purify `view`** — move hit-map building out of the draw into the Model,
    fixing the stale-hit-map bug on the way.
-5. **`Component`** — extract the config editor first (it is already the most
-   self-contained), then widgets.
+5. **`Component`** — the chrome first (status bar, drawer, palette), which is
+   what is left that is self-contained. This step used to say "the config editor
+   first, then widgets"; both of those have since been deleted, and the panes
+   that replace them are `View` + `Pane` per `console-plugins.md` §6 rather than
+   `Component`s.
 6. **Middleware stack** — introduce with `Trace` alone, which is useful the
    day it lands and proves the fold. `Guard` and `Chords` migrate into it after.
-7. **`subscriptions`** — land with the data-source supervisor, which needs the
-   diff anyway.
+7. **`subscriptions`** — land with the node manager, which needs the diff
+   anyway. That is `task-manager.md`'s supervisor, not the deleted data-source
+   one, but the diff is the same diff.
 8. **Split the crate into `core`/`runtime`** — last, when the boundary is real
    rather than aspirational.
 
 Steps 1–4 are worth doing whether or not the rest happens: each removes a class
-of bug this codebase has actually shipped.
+of bug this codebase has actually shipped. Steps 1 and 6 have started; see
+`tiling.rs`'s `FocusStack` and `console::middleware`.
 
 ## What this deliberately does not adopt
 

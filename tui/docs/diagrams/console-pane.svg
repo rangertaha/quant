@@ -1,0 +1,263 @@
+<!--
+  console-pane.svg — the point-to-row path.
+
+  Shows: a point (measurement / tags / fields / time) becoming a series key, the
+  series key being the row key of the ONE materialised Table the bus keeps per
+  topic, and N panes each rendering their own view over that same Table with
+  their own visible fields, filters, sort and cursor. The projection from points
+  to rows happens ONCE, at the bus — which is §9's performance argument.
+
+  Illustrates: docs/planning/console-plugins.md
+    §4 The data: one point model · §6 Many panes, one node
+    §8 Rules for node authors (tags are low cardinality, a field's type is stable)
+    §9 Performance: redraw amplification and per-frame re-projection
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so it
+  never depends on the host page colour. Light pastel fills, dark strokes, dark
+  text. No external references, no fonts, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 800" width="100%" role="img"
+     aria-label="The point to row path: point, series key, one materialised table per topic, N panes with their own views">
+  <title>Console pane — point to series key to one Table to N views</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .thead  { fill:#c2e3d3; stroke:#1a7a52; stroke-width:1; }
+      .trow   { fill:#f6fbf8; stroke:#1a7a52; stroke-width:0.6; }
+      .trowb  { fill:#eaf7f0; stroke:#1a7a52; stroke-width:0.6; }
+      .badge  { fill:#c2e3d3; stroke:#1a7a52; stroke-width:1; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-th    { font-family:monospace; font-size:8.5px; font-weight:bold; fill:#123f2c; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1160" height="800"/>
+  <rect class="frame" x="0.5" y="0.5" width="1159" height="799"/>
+
+  <text class="t-title" x="28" y="28">Console pane — one point, one series key, one Table, N views</text>
+  <text class="t-sub"   x="28" y="46">console-plugins.md  §4 One point model, the engine's · §6 Many panes, one node · §8 Rules for node authors · §9 Performance</text>
+
+  <!-- ============ the point ============ -->
+  <text class="t-sect" x="24" y="76">1 · WHAT A NODE EMITS</text>
+
+  <rect class="data" x="24" y="86" width="270" height="164" rx="6"/>
+  <text class="t-box"   x="34" y="106">POINT — one JSONL line on stdout</text>
+  <text class="t-mono"  x="34" y="124">measurement: "quote"</text>
+  <text class="t-mono"  x="34" y="140">tags:</text>
+  <text class="t-mono8" x="34" y="154">  symbol=BTC-USD  venue=XCME</text>
+  <text class="t-mono8" x="34" y="167">  class=crypto</text>
+  <text class="t-mono"  x="34" y="183">fields:</text>
+  <text class="t-mono8" x="34" y="197">  last="64101.85"  decimal, scale 2</text>
+  <text class="t-mono8" x="34" y="210">  bid ="64100.00"  decimal, scale 2</text>
+  <text class="t-mono8" x="34" y="223">  size=0.5          float</text>
+  <text class="t-mono8" x="34" y="240">time: 1785283200000000000  epoch ns</text>
+
+  <path class="edge" d="M159,252 V268"/>
+
+  <!-- ============ the series key ============ -->
+  <rect class="data" x="24" y="272" width="270" height="116" rx="6"/>
+  <text class="t-box"   x="34" y="292">SERIES KEY = measurement + tags</text>
+  <text class="t-mono8" x="34" y="310">quote,class=crypto,symbol=BTC-USD,</text>
+  <text class="t-mono8" x="34" y="322">venue=XCME</text>
+  <text class="t-note"  x="34" y="338">tags sorted, then interned on first sight ⇒ u64</text>
+  <text class="t-note"  x="34" y="356">This IS the row key: derived, never invented.</text>
+  <text class="t-note"  x="34" y="368">Table's uniqueness invariant is satisfied by</text>
+  <text class="t-note"  x="34" y="380">construction — and the cursor is a row, not a position.</text>
+
+  <!-- ============ author rules ============ -->
+  <rect class="note" x="24" y="402" width="270" height="116" rx="6"/>
+  <text class="t-box"  x="34" y="422">THE TWO RULES THIS DEPENDS ON</text>
+  <text class="t-note" x="34" y="440">Tags are low cardinality, always. Ids go in</text>
+  <text class="t-note" x="34" y="452">FIELDS, never tags: an order id or a timestamp</text>
+  <text class="t-note" x="34" y="464">in a tag is unbounded series ⇒ unbounded rows</text>
+  <text class="t-note" x="34" y="476">⇒ unbounded memory in a weeks-long process.</text>
+  <text class="t-note" x="34" y="494">A field's declared type is stable and</text>
+  <text class="t-note" x="34" y="506">authoritative: a conflicting point is rejected</text>
+  <text class="t-note" x="34" y="518">and reported, never silently mixed into a column.</text>
+
+  <path class="edge" d="M296,330 H346"/>
+  <text class="t-edge mid" x="321" y="324">upsert</text>
+
+  <!-- ============ the bus ============ -->
+  <text class="t-sect" x="350" y="76">2 · WHAT THE BUS KEEPS — ONE TABLE PER TOPIC</text>
+
+  <rect class="bus" x="350" y="86" width="410" height="340" rx="6"/>
+  <text class="t-box"  x="360" y="106">BUS — materialised Table</text>
+  <text class="t-note" x="360" y="121">topic: gen.quote   ·   retain: last point per series, series_max 2 000</text>
+  <rect class="badge" x="648" y="94" width="102" height="20" rx="10"/>
+  <text class="t-mono mid" x="699" y="108">version 47</text>
+
+  <rect class="thead" x="362" y="132" width="386" height="20"/>
+  <text class="t-th" x="370" y="146">series key</text>
+  <text class="t-th" x="448" y="146">symbol</text>
+  <text class="t-th" x="516" y="146">venue</text>
+  <text class="t-th" x="570" y="146">class</text>
+  <text class="t-th" x="630" y="146">last</text>
+  <text class="t-th" x="676" y="146">bid</text>
+  <text class="t-th" x="724" y="146">size</text>
+
+  <rect class="trow"  x="362" y="152" width="386" height="20"/>
+  <text class="t-mono8" x="370" y="166">…a91f</text>
+  <text class="t-mono8" x="448" y="166">BTC-USD</text>
+  <text class="t-mono8" x="516" y="166">XCME</text>
+  <text class="t-mono8" x="570" y="166">crypto</text>
+  <text class="t-mono8" x="630" y="166">64101.85</text>
+  <text class="t-mono8" x="676" y="166">64100.00</text>
+  <text class="t-mono8" x="724" y="166">0.5</text>
+
+  <rect class="trowb" x="362" y="172" width="386" height="20"/>
+  <text class="t-mono8" x="370" y="186">…b3c0</text>
+  <text class="t-mono8" x="448" y="186">ETH-USD</text>
+  <text class="t-mono8" x="516" y="186">XCME</text>
+  <text class="t-mono8" x="570" y="186">crypto</text>
+  <text class="t-mono8" x="630" y="186">3402.10</text>
+  <text class="t-mono8" x="676" y="186">3401.95</text>
+  <text class="t-mono8" x="724" y="186">2.0</text>
+
+  <rect class="trow"  x="362" y="192" width="386" height="20"/>
+  <text class="t-mono8" x="370" y="206">…7d12</text>
+  <text class="t-mono8" x="448" y="206">AAPL</text>
+  <text class="t-mono8" x="516" y="206">XNAS</text>
+  <text class="t-mono8" x="570" y="206">equity</text>
+  <text class="t-mono8" x="630" y="206">214.88</text>
+  <text class="t-mono8" x="676" y="206">214.86</text>
+  <text class="t-mono8" x="724" y="206">300</text>
+
+  <text class="t-mono8" x="370" y="226">… one row per retained series, up to series_max</text>
+
+  <text class="t-note" x="360" y="248" font-weight="bold">Projected ONCE, incrementally, as points arrive.</text>
+  <text class="t-note" x="360" y="262">Tags are strings and align left; fields are typed and numerics align right —</text>
+  <text class="t-note" x="360" y="274">no widget decides that, and rules compare values, not renderings.</text>
+  <text class="t-note" x="360" y="292">decimal travels as a string with a declared scale, so it sorts and compares</text>
+  <text class="t-note" x="360" y="304">exactly and is never rounded for display. Money is not an f64.</text>
+  <text class="t-note" x="360" y="322">The bus updates state and bumps the version. It never triggers a redraw:</text>
+  <text class="t-note" x="360" y="334">the run loop drains on its own cadence and draws at most one frame.</text>
+  <text class="t-note" x="360" y="352">Replace vs append is a READING, not a config guess: last-point-per-series is</text>
+  <text class="t-note" x="360" y="364">the tabular view, a time range is the windowed view — same stream.</text>
+  <text class="t-note" x="360" y="382">A late subscriber is served from the retained series, so a pane opened at 3pm</text>
+  <text class="t-note" x="360" y="394">draws immediately instead of waiting for the next point.</text>
+  <text class="t-note" x="360" y="412">Sorting keeps an index, rebuilt on a version or sort-key change, not per frame.</text>
+
+  <!-- ============ the panes ============ -->
+  <text class="t-sect" x="880" y="76">3 · N VIEWS OVER IT</text>
+
+  <path class="edge" d="M762,144 H876"/>
+  <text class="t-edge mid" x="819" y="138">Table + version</text>
+  <path class="edge" d="M762,274 H876"/>
+  <text class="t-edge mid" x="819" y="268">the SAME Table</text>
+  <path class="edge" d="M762,388 H876"/>
+  <text class="t-edge mid" x="819" y="382">no second projection</text>
+
+  <rect class="pane" x="880" y="86" width="256" height="116" rx="6"/>
+  <text class="t-box"   x="890" y="106">PANE #1  ·  view: grid</text>
+  <text class="t-mono8" x="890" y="124">visible: symbol venue last bid</text>
+  <text class="t-mono8" x="890" y="138">filter:  venue = XCME</text>
+  <text class="t-mono8" x="890" y="152">sort:    last ▼</text>
+  <text class="t-mono8" x="890" y="166">cursor:  series key …a91f</text>
+  <text class="t-note"  x="890" y="184">re-projects only when the topic version</text>
+  <text class="t-note"  x="890" y="196">changed or its own config did</text>
+
+  <rect class="pane" x="880" y="216" width="256" height="116" rx="6"/>
+  <text class="t-box"   x="890" y="236">PANE #2  ·  view: bars</text>
+  <text class="t-mono8" x="890" y="254">field:   last  (numeric + time)</text>
+  <text class="t-mono8" x="890" y="268">reading: window, 5 000 points</text>
+  <text class="t-mono8" x="890" y="282">visible: symbol last</text>
+  <text class="t-note"  x="890" y="300">offered because the schema has a numeric</text>
+  <text class="t-note"  x="890" y="312">field and a time — which views are on offer</text>
+  <text class="t-note"  x="890" y="324">is DERIVED, not declared by the node (§4)</text>
+
+  <rect class="pane" x="880" y="346" width="256" height="116" rx="6"/>
+  <text class="t-box"   x="890" y="366">PANE #3  ·  view: gauge</text>
+  <text class="t-mono8" x="890" y="384">filter:  symbol = BTC-USD</text>
+  <text class="t-mono8" x="890" y="398">field:   last</text>
+  <text class="t-note"  x="890" y="416">offered because exactly one numeric field</text>
+  <text class="t-note"  x="890" y="428">is in view. A pane cannot be set to a chart</text>
+  <text class="t-note"  x="890" y="440">for data that has no numbers in it.</text>
+  <text class="t-note"  x="890" y="456">No cursor, no sort — the view decides.</text>
+
+  <!-- ============ shared vs per pane ============ -->
+  <text class="t-sect" x="24" y="536">4 · WHERE THE WORK HAPPENS</text>
+
+  <rect class="data" x="24" y="546" width="540" height="106" rx="6"/>
+  <text class="t-box"  x="34" y="566">SHARED — done ONCE, at the bus</text>
+  <text class="t-note" x="34" y="584">· parsing the JSONL point</text>
+  <text class="t-note" x="34" y="597">· the series key, interned, and with it row identity</text>
+  <text class="t-note" x="34" y="610">· the materialised Table for the topic, updated incrementally</text>
+  <text class="t-note" x="34" y="623">· the version counter every pane compares against</text>
+  <text class="t-note" x="34" y="641">One process, one subscription, one Table, N views. The node is not duplicated and neither is its work.</text>
+
+  <rect class="pane" x="584" y="546" width="552" height="106" rx="6"/>
+  <text class="t-box"  x="594" y="566">PER PANE — only what is genuinely the operator's</text>
+  <text class="t-note" x="594" y="584">· which fields are visible and in what order        · the view itself: grid, bars, gauge, text, json</text>
+  <text class="t-note" x="594" y="597">· filters and alerts, built from the declared field list with a picker and validated at write time</text>
+  <text class="t-note" x="594" y="610">· sort direction and its index                                      · the cursor — a series key, so it survives re-sorts</text>
+  <text class="t-note" x="594" y="623">All of it saved in the layout file, and independent of the node's lifecycle.</text>
+  <text class="t-note" x="594" y="641">A pane fed by a completed task keeps its rows and says they have stopped being live — it never renders like a live feed.</text>
+
+  <!-- ============ the performance argument ============ -->
+  <rect class="note" x="24" y="666" width="1112" height="76" rx="6"/>
+  <text class="t-box"  x="34" y="686">§9  WHY THE PROJECTION HAPPENS ONCE</text>
+  <text class="t-note" x="34" y="704">A design that projects per pane makes the second view of a feed cost as much as the first: every grid-backed widget rebuilding its columns and rows every frame is</text>
+  <text class="t-note" x="34" y="717">roughly 2 000 retained series × 6 panes × 60 fps ≈ 720 000 row constructions per second before anything is drawn — which is what grid_data does today. With one</text>
+  <text class="t-note" x="34" y="730">Table per topic plus a version counter, the second, third and fourth view are nearly free. Measure it with :perf against gen.py at a hostile rate before steps 5–10.</text>
+
+  <!-- ============ legend ============ -->
+  <text class="t-sect" x="28" y="758">LEGEND — the same colours, box style and arrowhead are used in all four diagrams</text>
+
+  <rect class="node" x="30"  y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="778">node (a process)</text>
+  <rect class="bus"  x="140" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="160" y="778">bus / host</text>
+  <rect class="data" x="225" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="245" y="778">point · series · Table</text>
+  <rect class="pane" x="364" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="384" y="778">pane + view</text>
+  <rect class="mw"   x="454" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="474" y="778">middleware / manager</text>
+  <rect class="reg"  x="590" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="610" y="778">registry · manifest · form</text>
+  <rect class="disk" x="740" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="760" y="778">on-disk cache / layout file</text>
+  <rect class="err"  x="892" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="912" y="778">error / refusal path</text>
+  <rect class="note" x="1014" y="768" width="14" height="12" rx="2"/>
+  <text class="t-note" x="1034" y="778">note</text>
+</svg>

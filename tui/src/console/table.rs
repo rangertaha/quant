@@ -25,7 +25,7 @@
 use serde_json::Value;
 
 use super::grid::{Column, GridCell, GridRow};
-use super::widget::Align;
+use super::row::Align;
 
 pub(crate) mod json;
 

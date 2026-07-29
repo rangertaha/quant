@@ -4,71 +4,94 @@
 control plane of a running `quant serve` and cannot open the catalogue, the
 event store or the auth database — the crate that knows how to do those things
 is deliberately not a dependency. That single constraint is why the crate has
-219 dependencies instead of 594, and it is worth defending in review: a `use
-quant::…` in this crate is an architectural regression, not a convenience.
+185 dependencies against the engine's 604, and it is worth defending in review: a
+`use quant::…` in this crate is an architectural regression, not a convenience.
+The number was 219 until recently and fell because the data layer was deleted —
+`rusqlite` and the `sqlite` cargo feature went with the driver that needed them.
 
 One binary, `quantui` — the operator console (`src/console/`). The crate is also
 a library, so `#[cfg(test)]` usage is visible to `dead_code` and a blanket
 `allow` is never needed; see `src/lib.rs`.
+
+**Read §3 before anything else in here surprises you.** The console currently has
+no data layer at all, on purpose.
 
 ---
 
 ## 1. The shape
 
 ```
-             ┌── keys ──┐                    ┌─ persist.rs ─→ layout.json
+             ┌── keys ──┐                    ┌─ persist.rs ─→ tree.json
              │          ▼                    │
   crossterm ─┤      tiling.rs ──── tree ─────┤
              │      (the App)                │
              └── mouse ─┘   │                └─ render.rs ─→ ratatui frame
-                            │                        │
-                            ├─ fetch.rs ─→ HTTP ─→ quant serve
-                            │                        │
-                            └─ store: HashMap<leaf id, Box<dyn Widget>>
+                            │
+                            └─ (the data layer goes here — §3)
 ```
 
 - **`tile.rs`** — the tree. Splits (`Rows`/`Cols`/`Tabbed`/`Stacked`) and leaves.
-  Pure data; every layout operation is a method on it.
-- **`tiling.rs`** — the App. Owns the tree, the widget store, all transient UI
-  state, and the event loop. It is large; §5 says what that costs.
-- **`render.rs`** — the draw walk. A pure function of the tree plus a `Ctx`.
-- **`widget/`** — the widget trait and the built-ins: `table`, `health`, `perf`
-  and `empty`. A widget declares what data it needs, renders semantic rows, and
-  answers keys; it never draws.
-- **`grid.rs`** — the table engine the grid-backed widgets share (cursor,
-  filters, highlights, alerts, column order, windowing).
-- **`config_modal.rs`** — the per-widget editor (SOURCE / FILTERS / ALERTS /
-  ACTIONS / KEYMAP). SOURCE is two stacked sections: the query, and the RESPONSE
-  the source sent back — a status line over the payload itself. Pick a source,
-  write a query, read the answer.
-- **`source/surreal.rs`** — the `surrealdb` driver. Posts SurrealQL to the
-  server's HTTP `/sql` endpoint; a CLIENT, not an embedded engine, because an
-  embedded handle cannot be pointed at the database a running server already has
-  open and the `surrealdb` crate would undo this crate's whole dependency
-  argument. Sends the response back verbatim for the SOURCE tab to draw.
-  The console's OWN database is one switch — `[database] enabled` in
-  `settings.toml` — and is synthesised into the source list rather than written
-  out in `sources.toml`: its address is not a question the operator should have
-  to answer about the application's own store. An entry they write under the
-  same name wins. `sources.toml` remains the way to reach some OTHER SurrealDB,
-  and is the only one of the two that takes credentials.
-- **`activity.rs`** — a small per-source ring of timestamped lines. The
-  supervisor's `State` is ONE value that overwrites (retry 3 replaces retry 2, a
-  recovery erases the failure), so without this the transitions are kept
+  Pure data; every layout operation is a method on it. A leaf holds a
+  `WidgetSpec` — a `kind` string plus a config map — which is what a pane's
+  binding is *saved* as, whatever ends up reading it.
+- **`tiling.rs`** — the App. Owns the tree, all transient UI state, and the event
+  loop. It is by far the largest module in the crate; §5 says what that costs.
+- **`render.rs`** — the draw walk. A function of the tree plus a `Ctx`, which
+  carries the theme in force, the hit sinks, and the per-frame timings.
+- **`grid.rs`** — the table engine: cursor, filters, highlights, alerts, search,
+  column order and windowing. It takes columns and rows each frame and keeps only
+  the *interaction* state across refreshes, so nothing that produces rows has to
+  own a cursor.
+- **`table.rs`** — `Table`, the one shape tabular data takes: one cell per
+  column, unique row keys, enforced by the constructors rather than re-derived by
+  each producer. `table/json.rs` builds one out of arbitrary JSON.
+- **`row.rs`** — the semantic row vocabulary (`Align`, `Tone`, `Cell`, `Row`,
+  `DataMode`, `Health`). It outlived the widget layer it was declared in because
+  `grid`, `render` and `table` all speak it, and so will whatever replaces the
+  widget layer.
+- **`chrome.rs`** — status bar, `:` line, completion popup, which-key drawer.
+- **`ui.rs`** — the shared drawing primitives everything above composes from:
+  modal frames, rails, text inputs, selects, windowing arithmetic, the meter.
+- **`trie.rs`** — the sequence-trie keymap (`Ctrl-w h`, `g t`) and the
+  `keybindings.toml` overlay on it.
+- **`command.rs` / `complete.rs`** — the `:` command table and its
+  context-sensitive completion.
+- **`action.rs`** — row actions: what `Enter` offers on a grid's selection,
+  merged by id from `actions.toml` and the pane's own config, emitting a named
+  event.
+- **`middleware.rs`** — the `Stack` wrapped around that event seam. A layer may
+  observe and may swallow; it may not rewrite an event into a different one.
+- **`activity.rs`** — a small per-producer ring of timestamped lines. A single
+  `state` value overwrites its own history (retry 3 replaces retry 2, a recovery
+  erases the failure it recovered from), so without this the transitions are kept
   nowhere. Timestamps are formatted by the caller, as `chrome::Status` takes its
   clock, so nothing here calls `now()` and tests hand it literals.
-- **`chrome.rs`** — status bar, `:` line, completion popup, which-key drawer.
+- **`perf.rs`** — frame counters, always collecting. `:perf` is the display, not
+  the switch; a report from a session that was not measuring is the failure mode
+  a flag would guarantee.
+- **`persist.rs`** — the layout file. §4.
+- **`config.rs` / `settings.rs` / `theme.rs`** — the config-file registry and the
+  two files with real values in them. `config::all` is the authority on the list
+  and §4 here is the summary, held in step by a test that reads this document.
+- **`src/client/`** — the console's entire contact with the server: the error
+  vocabulary, path and session-file discovery, and one place that builds every
+  outbound `reqwest` client with a timeout it cannot be constructed without.
+  These are deliberate copies of the corresponding `quant` modules, because
+  depending on that crate would put DataFusion, Arrow, Parquet and SurrealDB into
+  a terminal UI's build for the sake of four leaf modules.
 
 ## 2. The rules that hold it together
 
-**Widgets declare, the renderer draws.** A widget returns `Vec<Row>` of semantic
-cells with *tones* (`Focus`, `Danger`, `Muted`), never styles. One theme decides
-what a tone looks like. This is why a theme change needs no widget edits — and
-why `Tone::Focus` can mean "the cursor row, in a pane that has the keyboard"
-without a single widget knowing whether its pane does. `render::tone_style`
-takes that flag and is the only place that resolves it (`Theme::cursor_on`).
-Meaning tones — ok, warn, danger — deliberately do NOT dim: a breach is a breach
-in a pane you are not looking at.
+**Producers declare, the renderer draws.** Whatever fills a pane returns
+`Vec<Row>` of semantic cells with *tones* (`Focus`, `Danger`, `Muted`), never
+styles. One theme decides what a tone looks like. This is why a theme change
+needs no edit at the producing end — and why `Tone::Focus` can mean "the cursor
+row, in a pane that has the keyboard" without the producer knowing whether its
+pane does. `render::tone_style` takes that flag and is the only place that
+resolves it (`Theme::cursor_on`). It did not, for a long time: every pane painted
+its cursor at full accent, so a four-pane layout showed four cursor bars with
+nothing saying which one the arrows reached. Meaning tones — ok, warn, danger —
+deliberately do NOT dim: a breach is a breach in a pane you are not looking at.
 
 **The cursor is a row, not a position.** The grid stores the row's key and
 resolves it to an index against the rows in hand — in `render`, in every key
@@ -77,14 +100,22 @@ under a streaming source (which prepends), so the bar crawled off the operator's
 row and `y` submitted rows they had never highlighted. When the row genuinely
 disappears, the clamped index is the fallback.
 
+And the corollary, which is the largest bug class in this crate's notes: **a row
+key that somebody invented is a row key that collides.** A record with no `id`
+keyed every such row the same, and two of them were one row as far as the grid
+could tell. The replacement design derives the key instead — measurement plus
+sorted tags, unique by construction — which is the single reason to prefer it
+over another hand-written scheme.
+
 **Rules compare values, not renderings.** A `GridCell` carries the number it
-displays, and `filters`/`highlights`/`alerts` order by that number. Comparing
-the formatted text is wrong in a way that looks right: a return rendered
-`+2.10%` does not parse as a float, so `return lt 0` fell through to bytewise
-ordering — where `+` sorts below `0` — and matched every profitable run.
-Formatting is presentation; comparison is data. A cell whose host declared no
-value falls back to parsing its text (`$1,200.00`, `+2.10%`), and only genuine
-words are ordered lexicographically.
+displays, and `filters`/`highlights`/`alerts` order by that number. Comparing the
+formatted text is wrong in a way that looks right: a return rendered `+2.10%`
+does not parse as a float, so `return lt 0` fell through to bytewise ordering —
+where `+` sorts below `0` — and matched every profitable run. Formatting is
+presentation; comparison is data. A cell whose producer declared no value falls
+back to parsing its text (`$1,200.00`, `+2.10%`), and only genuine words are
+ordered lexicographically. That fallback is a safety net for JSON of unknown
+shape, not the intended path.
 
 **A rule is validated where it is written, and never deleted behind the
 operator's back.** The three rule kinds resolve columns at apply time and fail
@@ -96,10 +127,15 @@ back out (`Grid::unparsed`) with a notice: dropping it on load and re-emitting
 the array on the next unrelated edit silently garbage-collected operator rules
 off disk.
 
-**State is derived wherever it can be.** The config editor is shown exactly when
-a widget reports `edit` mode — there is no `modal_open` flag that could disagree
-with the widget about whether it is being edited. Same for the which-key drawer
-(open when a key sequence is pending) and the danger banner.
+Validating against *live* columns has a known hole, and it is one of the
+arguments for §3's replacement: a correct rule cannot be written for an empty
+pane or a stopped producer, because there are no columns yet to check it against.
+
+**State is derived wherever it can be.** There is no `modal_open` flag that could
+disagree with the thing it describes — `modal_open()` is computed from
+`input_owner()`, the which-key drawer is open exactly when a key sequence is
+pending, and the danger banner is a function of what the console knows rather
+than a bit somebody remembered to clear.
 
 **One definition per idea.** Where the same concept appeared twice it has been
 collapsed to one function, and the comment on it says what went wrong before:
@@ -108,27 +144,21 @@ collapsed to one function, and the comment on it says what went wrong before:
 |---|---|
 | `render::leaf_label` | the pane border and `:rename` |
 | `render::danger` | the border tint and the declared-mode rule |
-| `config_modal::render_scrolled` | every tab body |
-| `config_modal::Picker` | every list the editor drops down |
-| `WidgetMeta::grid()` | every grid-backed widget |
+| `text::cols` | every width in the console, because a CJK glyph is two columns |
+| `ui::window_start` | every scrolling list |
+| `table::Table` | every producer of rows, and the grid that consumes them |
 | `command::ALL` | `:` dispatch, `:commands`, and key bindings |
-| `Widget`'s grid defaults | every grid-backed widget's keys/mouse/config/mode |
+| `Health::rank` | anywhere "the worst component" has to mean one thing |
+| `clamped` | every floor-against-computed-ceiling, after three shipped panics |
 
-**A grid widget inherits the grid contract; it does not copy it.** A widget says
-what it is (`grid()`, `grid_mut()`, `grid_data()`, `grid_source()`) and the trait
-defaults supply keys, polling, clicks, the wheel, the area, the mode chrome, the
-config and raw-key capture. These were copied per widget, and each omission
-broke that feature silently for that widget alone: the mouse was dead over
-several widgets, their search buffers were eaten by the app's key leaders, and
-some reported `edit` mode with no config to draw — so a widget that told the
-operator to "open the config and pick one" could not be configured at all.
-
-**Money-path signals only ever get louder.** A widget's stored config can declare
+**Money-path signals only ever get louder.** A pane's stored config can declare
 `TRAIN`/`TEST`/`PAPER`/`LIVE` via its `mode` key, and that declaration can
-*raise* the border's alarm but never lower it (`render::danger`). The editor for
-it is gone — `data_mode`, which a widget derives from its own data, was always
-the authoritative half — but the signal a layout file carries still reads. A
-config file must not be able to paint over what the broker state actually says.
+*raise* the border's alarm but never lower it (`render::danger` is the one
+ordering, held by `a_declared_mode_can_only_raise_the_alarm`). A config file must
+not be able to paint over what the broker state actually says. There is no editor
+for it, and there should not be: the authoritative half was always the mode
+derived from the data itself, and that half is currently missing along with the
+rest of the data layer.
 
 **Input ownership is a VALUE, not an ordering.** `Owner::ALL` is the precedence
 list — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`, `Relations`, `Picker`,
@@ -144,15 +174,14 @@ whose order *was* the z-order, with nothing tying it to the precedence list — 
 the two disagreed in three places. An owner active but not drawn is a frozen
 console, and an owner drawn under something else is a keystroke going somewhere
 the operator cannot see; both have shipped. `Owner::layer` maps owners to what
-draws them, which is not one-to-one: the config editor draws its own dropdown and
-its query box, and a rename and a raw-capturing widget draw in place rather
-than as overlays.
+draws them, which is not one-to-one: a rename and a raw-capturing pane draw in
+place rather than as overlays.
 
 This used to be a chain of twenty `if … { return }` blocks whose correctness was
 the order they happened to sit in, with nothing anywhere stating what the order
 meant. Two bugs came out of exactly that: `E` (detach) sat above the rename
-buffer, so renaming a pane "Exchange" detached the editor and ate the letter;
-the rail's mnemonics sat above the key-sequence trie, so `Ctrl-w h` meant "go to
+buffer, so renaming a pane "Exchange" detached the editor and ate the letter; the
+rail's mnemonics sat above the key-sequence trie, so `Ctrl-w h` meant "go to
 HELP" instead of "focus left". In both, a thief ran first and returned, the real
 owner never saw the key, the compiler was happy and every test passed.
 
@@ -161,41 +190,114 @@ Two things it does not cover, on purpose:
 - A **pending key sequence** is not ownership — it is a leader mid-flight, so
   `Dropdown` and `WidgetRaw` stand aside while one is building and the trie gets
   its second key.
-- Anything the editor binds also checks `editing_keys` for the same reason.
+- Anything an in-pane editor binds checks the same "am I editing" predicate, for
+  the same reason.
 
 `no_shortcut_fires_while_anything_owns_the_keyboard` asserts the rule itself
-across every owner, rather than one bug at a time.
+across every owner, rather than one bug at a time, and
+`every_owner_that_holds_the_keyboard_is_drawn` asserts the painter's half — so a
+new owner is covered by both the day it is added.
 
 **The pointer asks the same question.** `modal_open()` — which gates clicks and
 the wheel — is *derived* from `input_owner()` rather than listing the owners
 again. It used to be its own list of `is_some()` checks, and the two drifted the
 moment a buffer was added: the rename and query fields owned every key but no
-clicks, so a click moved focus out from under a half-typed query and the
-text committed to whichever widget was clicked. One question, three devices.
+clicks, so a click moved focus out from under a half-typed query and the text
+committed to whichever pane was clicked. One question, three devices.
 
-## 3. Configuration
+**Ownership is a stack, not a slot.** Overlays nest — help opened over a
+half-filled form must return to that form when it closes, which
+`an_overlay_over_another_does_not_destroy_it` pins. `Owner::ALL` answers "who has
+the keyboard"; `FocusStack` answers "what is open, and what is underneath it".
+Conflating the two would have destroyed the form the moment the operator pressed
+a key to dismiss the help they opened to check one binding. The migration of
+payloads into that stack is deliberately one owner at a time (§5a).
 
-Seven optional files under `<config>/console/`, `--config DIR` overriding where
+## 3. There is no data layer, and that is on purpose
+
+**Everything that produced rows has been deleted rather than migrated.** Route
+polling into a `Snapshot` (`fetch.rs`), the `DataSource` driver layer and its
+`http`/`surreal`/`sqlite` drivers (`source/`), the source list (`sources.rs`),
+the `Widget` trait with its registry and every built-in widget (`widget/`), and
+the ~3,400-line hand-written config editor (`config_modal.rs`) are all gone.
+SurrealDB left the dependency tree entirely, and with it the `[database]` switch
+in `settings.toml`; `rusqlite` and the `sqlite` cargo feature left with the
+driver that used them.
+
+The replacement is designed and not built. **`docs/planning/console-plugins.md`
+is the source of truth** for where this goes; the short version is that a data
+feed becomes a file and a process rather than a Rust type and a recompile, every
+node declares its own schema, and the config UI is generated from that
+declaration instead of hand-written per feature.
+
+Three things had to be true at once and were not, which is why deletion was
+cheaper than migration:
+
+- **A widget `kind` conflated three things** — where rows came from, what shape
+  they had, and how they were drawn — so every feed cost a Rust type, and every
+  such type had to re-inherit the grid contract by hand. `Widget` had 22 methods
+  of which 19 were defaults, and the doc comment on each default was a list of
+  what broke when one widget forgot it: the mouse dead over three panes, a search
+  buffer eaten by the app's key leaders, a pane reporting `edit` mode with no
+  config to draw.
+- **There were two ingress paths doing the same job**, `fetch.rs` and
+  `source::Supervisor`, with two key spaces that had to never collide.
+- **The config editor was written by hand, per feature**, so a new kind of
+  configurable thing cost a new tab.
+
+What that means for anyone reading the code today: a leaf draws its frame, its
+label and the line `<kind> — no data layer`. That is deliberate. A blank pane is
+indistinguishable from a producer that is working and has nothing to say, and
+avoiding exactly that confusion is the design's own stated goal.
+
+The pieces kept through the deletion are the ones the new design consumes
+unchanged: `row.rs`'s vocabulary, `table::Table`'s uniqueness invariant,
+`grid.rs`'s whole interaction surface, `action::merge`, `middleware::Stack`, and
+`activity.rs`'s per-producer ring. `services/gen.py` and `services/news.py`
+already speak the producing half of the wire and are compiled into nothing —
+they are the reference shape, and `services/README.md` documents the contract
+they hold to.
+
+The related plans, none of them built: `docs/planning/task-manager.md` (the
+process supervision and DAG that `console-plugins.md` assumes),
+`docs/planning/banner.md` (an app-level interruption surface), and
+`docs/planning/architecture-elm.md` (the loop `tiling.rs` is being moved toward,
+with a status header saying which of its parts survived).
+
+## 4. Configuration
+
+Six optional files under `<config>/console/`, `--config DIR` overriding where
 that is. All follow one contract — read if present, defaults if not, a malformed
 one warns rather than refusing to start — and all are **seeded on first run** by
 `config::ensure`, from the one table in `config::all` that every consumer reads.
 
 | File | Holds |
 |---|---|
-| `settings.toml` | console behaviour (`slide_ms`, `keys_height_pct`) |
+| `settings.toml` | console behaviour (`mod_key`, `slide_ms`) |
 | `theme.toml` | colours, border type, which edges are drawn |
-| `sources.toml` | the data sources a grid can be pointed at |
 | `keybindings.toml` | an overlay on the built-in bindings |
 | `commands.toml` | the operator's own words for what a command does |
 | `actions.toml` | what `Enter` offers on a grid's selection |
 | `middleware.toml` | layers in the path of every action event |
+
+**`sources.toml` is no longer among them.** It described the driver-per-kind data
+layer that §3 deleted, and it is not being seeded as an empty list in the
+meantime: a config file describing a subsystem that does not exist is worse than
+no file, because an operator will fill it in and wonder why nothing happens. Its
+replacement is a **directory** — one file per node, the name being the file stem
+— so that adding, copying and deleting a node is a file operation and "which
+nodes do I have" is an `ls`. Duplicate names are impossible for the same reason
+two files cannot share a path. `services/` in this repository is the reference
+shape; see `console-plugins.md` §5 and `task-manager.md`'s configuration section.
 
 **TOML, because these are HAND-EDITED and JSON cannot carry a comment.** Nobody
 ever chose JSON — `serde_json` was already a dependency for the wire format, so
 config cost nothing — and the tell was `theme::default_file` carrying a comment
 in the *source* apologising that it could not put one in the file. No flag day:
 `.toml` wins if present, `.json` is read if not, nothing rewrites either, and
-only `.toml` is ever seeded.
+only `.toml` is ever seeded — including the check that an existing `.json` is not
+shadowed by a `.toml` dropped beside it, because the operator would edit the file
+they know and watch nothing happen.
 
 Seeding never changes behaviour: what is written is what would have been used,
 held by a test that loads each seeded file back and compares it to the built-in
@@ -205,89 +307,123 @@ nothing — they are overlays, and an active line PINS the value: a later change
 a built-in default would never reach an operator who had started the console
 once, and they would have no way to know why. `theme.toml` shipped
 `border_type = "plain"` uncommented and did exactly that. A class test walks
-`config::all` and refuses an active setting in any file marked as a template.
+`config::all` and refuses an active setting in any file marked as a template, and
+a second one asserts that the table above names every file that is seeded —
+because that table had already drifted two files and a whole file format behind
+the code.
 
-## 4. Persistence
+## 5. Persistence
 
-The layout file is the console's only durable state: the tree, each leaf's name,
-and each widget's config (source, SQL, filters, highlights, alerts, mode,
-refresh, description). Written atomically (temp file + rename) under a
-single-instance lock; a second console runs read-only rather than fighting over
-it. Grid edits reach the tile as they are made via `SetConfig`, so SAVE is a
-commit point, not a transaction boundary.
+The layout file (`tree.json`) is the console's only durable state: the tree, each
+leaf's name, each pane's `WidgetSpec` — kind plus config — and the floating
+layer, saved beside the tree rather than inside it because a float is precisely a
+pane that left the tiling layer. `--profile NAME` gives an independent,
+separately-saved workspace; keybindings and theme stay shared.
 
-## 5. Known architectural problems
+Every degradation is chosen so a bad day cannot erase a layout:
+
+- Written **atomically** — temp file, fsync, rename, fsync the directory — so a
+  crash cannot leave a zero-length `tree.json` where a layout used to be.
+- Under a **single-instance lock** created with `CREATE_NEW`, not read-then-write:
+  two consoles started together both found no lock, both wrote their pid, and the
+  second to quit saved its older tree over the first's work. A second console now
+  runs read-only. A stale lock is taken over only when its recorded pid is both
+  dead and, if alive, not this program — liveness alone said the lock was held
+  forever after a reboot recycled the pid.
+- A file **newer than this build** boots blank and read-only rather than being
+  rewritten down to what this build understands.
+- A **malformed** file is set aside as `tree.json.bad-<n>` and the default
+  workspace boots, so a one-time corruption does not silently erase the layout
+  forever. If it cannot be set aside, the console runs read-only.
+- Only `NotFound` means "there is nothing here". Every other read error used to
+  land in the same arm, so a file that existed but was not UTF-8, or could not be
+  read at all, booted blank, *writable*, and with no note — and the next clean
+  exit replaced the operator's layout with an empty strip.
+
+## 6. Known architectural problems
 
 Written down because they are real, not because they are urgent.
 
-### 5a. `tiling.rs` is ~6,700 lines and holds every piece of UI state
+### 6a. `tiling.rs` holds every piece of UI state
 
-The App struct carries the tree, the store, and around thirty transient fields
-(`cmdline`, `find`, `form`, `picker`, `confirm`, `rename`, `query_edit`,
-`config_scroll`, …).
+The App struct carries the tree and around thirty transient fields (`cmdline`,
+`find`, `form`, `picker`, `confirm`, `rename`, scroll offsets, …). The file is
+several times the size of any other module in the crate.
 
 **Half fixed.** Which of them *answers a key* is now decided in one place
 (`input_owner`, §2), so the ordering of `handle_key` is no longer load-bearing
 and shortcuts cannot fire out of a text buffer. What remains is that two of those
 fields can still be `Some` at once — ownership is *derived* from the state rather
-than *being* the state. Folding them into the enum itself
-(`Focus::Renaming(Rename)`, `Focus::CommandLine(String)`, …) would make the
-illegal states unrepresentable rather than merely unreachable. That is a bigger
-job: ~30 fields move and the borrow checker objects to match arms holding
-`&mut self.focus` while calling `&mut self` methods.
+than *being* the state. Folding each payload into the `Focus` stack makes the
+illegal states unrepresentable rather than merely unreachable, and that migration
+is deliberately one owner at a time: the fields have about two hundred references
+between them, and a single sweep of that size is how a refactor ships three
+regressions. This one already has.
 
-### 5b. ~~Editor state is global, but several editors can be open~~ — fixed
+The target shape, and the correction that came out of building it, are in
+`docs/planning/architecture-elm.md` §Migration — which `tiling.rs` and
+`middleware.rs` both cite by name.
 
-All of it — tab, which PANE has the keyboard, scroll, dropdown, query buffer —
-is now one `EditorState` per leaf. The FOCUSED editor's copy lives in the App's own
-fields (it is the one taking keys, and a map lookup on every keystroke would be
-noise); every other editor's is parked in `editors: HashMap<u64, EditorState>`
-and swapped on focus by `sync_editor_focus`.
+### 6b. ~~Editor state is global, but several editors can be open~~ — retired
 
-That swap is called at the start AND end of both `handle_key` and `handle_mouse`
-— the end matters because the key just handled may be *what moved focus*
-(`Ctrl-w l`), and the next reader must not see the state of the pane that was
-left. Parked entries are dropped when a leaf stops editing, so a leaf id reused
-by a later pane cannot inherit an editor.
+Per-leaf editor state, swapped on focus, was the fix; the hand-written editor it
+belonged to has since been deleted with the rest of the data layer. The lesson is
+worth carrying into whatever replaces it: the swap had to happen at the start
+AND end of both `handle_key` and `handle_mouse`, because the key just handled may
+be *what moved focus* (`Ctrl-w l`), and the next reader must not see the state of
+the pane that was left. Parked state had to be dropped when a leaf stopped
+editing, so a leaf id reused by a later pane could not inherit an editor.
 
-### 5c. The layout tree has one `name` per node, and a leaf can be a tab
+### 6c. The layout tree has one `name` per node, and a leaf can be a tab
 
 When a pane sits directly under the root tab strip, that leaf *is* the tab, so
-`tab_label` falls back to its name — renaming the widget renames the tab. It is
+`tab_label` falls back to its name — renaming the pane renames the tab. It is
 consistent (there is one name because there is one node) but it makes
 `:rename tab` and `:rename widget` the same operation in that one shape.
 
-### 5d. The refresh interval is per-widget but the poll is global
+### 6d. Hit maps are rebuilt every frame and read on the next event
 
-Each widget declares a refresh interval; fetches are coalesced across widgets by
-route, so the console polls at the *fastest* interval any visible widget asks
-for. A widget can speed the poll up but never slow it below the 3s default, so
-one forgotten `1h` cannot stall the others. A genuine per-widget cadence needs
-per-route timers in `fetch.rs`.
+`leaf_hits` and the tab hit boxes describe the frame just drawn — they are pushed
+by the render walk as each element is drawn, which is what fixed a nested
+`Tabbed` container's titles being drawn and not clickable. But a click arriving
+after a resize and before a redraw is tested against stale rectangles. In
+practice the redraw wins the race; the correct fix is to invalidate the maps on
+resize, and the deeper one is `architecture-elm.md`'s rule that `view` must not
+write.
 
-### 5e. Hit maps are rebuilt every frame and read on the next event
+### 6e. ~~The float is centred on the whole frame~~ — fixed
 
-`leaf_hits`, `config_tab_hits`, `config_btn_hits` describe the frame just drawn.
-A click arriving after a resize but before a redraw is tested against stale
-rectangles. In practice the redraw wins the race; the correct fix is to
-invalidate the maps on resize.
-
-### 5f. ~~The float is centred on the whole frame~~ — fixed
-
-A detached editor now centres on the layout BODY, not `f.area()`, so it can no
+A detached float now centres on the layout BODY, not `f.area()`, so it can no
 longer land on the status bar or the danger banner riding in it. Held by
 `a_floating_editor_never_covers_the_status_bar` down to a 40×10 terminal.
 
-## 6. Testing
+### 6f. Doc references in the source outlived the docs
 
-Fully tested (`cargo test`). Two habits worth keeping:
+Several module headers cite documents that no longer exist — `widget-interaction.md`,
+`tiling.md`, `docs/dia/widget.png`, and the repository-level
+`docs/reference/status-codes.md` that `src/client/` was copied alongside. The
+claims those headers make are still accurate; the pointers are not. This is worth
+a sweep, not a rewrite.
+
+## 7. Testing
+
+Fully tested (`cargo test`). Three habits worth keeping:
 
 - **Layout arithmetic is unit-tested separately from drawing**, because a bad
   `Rect` is a panic that leaves the terminal in raw mode.
 - **Rendering is asserted against a `TestBackend` string**, so a test says what
   the operator would see rather than what a function returned.
-**Gone with the mock server:** `payloads_carry_exactly_the_keys_the_widgets_read`
-asserted the fake server's payloads against what the widgets parse, since two
-binaries cannot check each other at compile time. It had caught two real
-contract bugs. Nothing now checks that the console's idea of a route's shape
-matches the engine's — that check is worth rebuilding somewhere.
+- **Class tests assert the rule, not the bug.**
+  `no_shortcut_fires_while_anything_owns_the_keyboard` walks every owner;
+  `the_empty_on_purpose_templates_have_no_active_setting` and
+  `the_architecture_doc_names_every_file_that_is_seeded` walk `config::all`. Each
+  exists because the same defect had already appeared in two places, and each
+  covers the next instance without anyone remembering to.
+
+**Gone with the data layer:** `payloads_carry_exactly_the_keys_the_widgets_read`
+asserted the mock server's payloads against what the widgets parsed, since two
+binaries cannot check each other at compile time. It had caught two real contract
+bugs. Nothing now checks that the console's idea of a producer's shape matches
+what the producer sends — and under §3's design that check has an obvious home,
+because a node's schema is declared on the wire rather than inferred. It should
+be rebuilt there.

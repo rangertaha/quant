@@ -38,13 +38,6 @@ path = "src/main.rs"
 # hundred lines on `std::net`, where a framework would put the server's tree back
 # into the lockfile. Development only; it serves invented data.
 
-# Each data-source driver that costs a real dependency is opt-in, so an operator
-# who wants SQLite does not compile anything else. `http` and `sse` need nothing
-# beyond `reqwest`, which is already here, so they are always built.
-[features]
-default = ["sqlite"]
-sqlite = ["dep:rusqlite"]
-
 [dependencies]
 # --- errors ---
 anyhow = "1"
@@ -67,17 +60,6 @@ crossterm = "0.29.0"
 # Immediate-mode frames, constraint layout, and TestBackend for the
 # snapshot-style UI tests.
 ratatui = "0.30"
-
-# A data source is a long-running service behind a `dyn` trait object, and
-# `async fn` in traits is still not dyn-compatible. The alternative is every
-# driver hand-writing `Pin<Box<dyn Future>>`, which taxes exactly the people the
-# plugin framework is meant to make things easy for.
-async-trait = "0.1"
-# `sqlite` driver only; see [features]. Pinned to the release whose
-# `libsqlite3-sys` matches the one `sqlx` already resolves to in this workspace:
-# only one package in a build graph may `links = "sqlite3"`, so a newer rusqlite
-# would fail to resolve rather than merely costing a second copy.
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 
 # --- cli ---
 tracing = "0.1"
