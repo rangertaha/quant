@@ -122,11 +122,6 @@ fn collect(t: &Tile, routes: &mut BTreeSet<String>, sources: &mut BTreeSet<Sourc
 /// stale result from a pre-reconnect client can be recognized and dropped.
 struct Fetched {
     route: String,
-    /// The payload, or what went wrong. The error used to be dropped on the
-    /// floor with `.ok()`, which made an authentication failure INVISIBLE: with
-    /// no valid token every route 401s, `drain` reports nothing changed, and on
-    /// a cold start the "reconnecting…" banner never fires either (it needs a
-    /// previous success). The operator got empty widgets and silence.
     data: Result<Value, String>,
     gen: u64,
 }
@@ -137,31 +132,8 @@ pub struct Fetcher {
     tx: UnboundedSender<Fetched>,
     rx: UnboundedReceiver<Fetched>,
     in_flight: HashSet<String>,
-    /// Bumped on every `set_client` (reconnect). A `Fetched` from an older
-    /// generation is ignored, so an old client's slow response can never
-    /// overwrite fresh data nor corrupt the current in-flight bookkeeping.
     gen: u64,
-    /// The most recent fetch failure not yet reported, and the last one that
-    /// WAS — so a route failing every poll is said once rather than repainting
-    /// the status line three times a second.
-    /// The failure not yet reported, and the last one that WAS — each with the
-    /// ROUTE it came from.
-    ///
-    /// The route matters: "has it recovered since?" is a question about one
-    /// route. A single `recovered` flag set by any route's success made a
-    /// permanently-broken route re-report on EVERY cycle as long as some other
-    /// route was fine — which is the repaint this suppression exists to prevent,
-    /// arrived at from the other direction.
     error: Option<(String, String)>,
-    /// The last message reported PER ROUTE.
-    ///
-    /// A single slot could only remember one route, and every message is
-    /// route-prefixed so two routes never produce the same one — so with a
-    /// server down and `/account` and `/runs` both failing, each poll found a
-    /// different pair than the one remembered and reported it. The status line
-    /// was repainted every cycle with alternating errors, each clobbered before
-    /// it could be read: the exact repaint the suppression exists to prevent,
-    /// reached with two dead routes instead of one.
     reported: std::collections::BTreeMap<String, String>,
 }
 
@@ -179,10 +151,6 @@ impl Fetcher {
         }
     }
 
-    /// Swap in a freshly-resolved client (after a reconnect): bump the
-    /// generation (so any still-running OLD-client tasks are dropped on
-    /// arrival) and clear the in-flight set so requests re-fire immediately
-    /// with the new client/token.
     pub(crate) fn set_client(&mut self, client: Client) {
         self.client = client;
         self.invalidate();
@@ -267,6 +235,22 @@ impl Fetcher {
 
 #[cfg(test)]
 mod tests {
+
+    /// A `table` pane on `type_name` — the surviving route-declaring widget.
+    ///
+    /// These tests are about the WALK, not about any particular widget, and
+    /// they used `bots`/`runs` because those existed. `table`'s route is
+    /// `/entity/of/<type>`, so two types give two distinct routes.
+    fn table_of(type_name: &str) -> Tile {
+        let mut spec = crate::console::tile::WidgetSpec::new("table");
+        spec.config
+            .insert("type".into(), serde_json::json!(type_name));
+        Tile::Leaf {
+            id: 0,
+            name: None,
+            widget: spec,
+        }
+    }
     use super::*;
     use crate::console::tile::SplitLayout;
     use serde_json::json;
@@ -424,19 +408,19 @@ mod tests {
 
     #[test]
     fn visible_routes_skip_hidden_tabs() {
-        // Tabbed[ tab0: bots, tab1: runs ] focused on tab0 → only /bots.
+        // Tabbed[ tab0: trader, tab1: venue ] focused on tab0 → only trader.
         let mut t = Tile::split(
             SplitLayout::Tabbed,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![table_of("trader"), table_of("venue")],
         );
         if let Tile::Split { focused, .. } = &mut t {
             *focused = 0;
         }
-        assert_eq!(visible_routes(&t), vec!["/bots".to_string()]);
+        assert_eq!(visible_routes(&t), vec!["/entity/of/trader".to_string()]);
         if let Tile::Split { focused, .. } = &mut t {
             *focused = 1;
         }
-        assert_eq!(visible_routes(&t), vec!["/runs".to_string()]);
+        assert_eq!(visible_routes(&t), vec!["/entity/of/venue".to_string()]);
     }
 
     #[test]
@@ -444,63 +428,15 @@ mod tests {
         // Cols[ bots, runs ] — both visible → both routes, deduped + sorted.
         let t = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs"), Tile::leaf("bots")],
+            vec![table_of("trader"), table_of("venue"), table_of("trader")],
         );
         assert_eq!(
             visible_routes(&t),
-            vec!["/bots".to_string(), "/runs".to_string()]
+            vec!["/entity/of/trader".to_string(), "/entity/of/venue".to_string()]
         );
     }
 
-    /// One walk, both ingresses. A widget reading a data source must not also
-    /// be counted as a route to poll, and the visibility rule must be the same
-    /// for both — a second traversal would eventually disagree about which
-    /// widgets are live.
-    #[test]
-    fn one_walk_separates_routes_from_sources_and_honours_visibility() {
-        use crate::console::tile::WidgetSpec;
-        let mut src = WidgetSpec::new("source");
-        src.config
-            .insert("source".into(), serde_json::json!("books"));
-        let mut hidden = WidgetSpec::new("source");
-        hidden
-            .config
-            .insert("source".into(), serde_json::json!("ledger"));
-
-        let mut t = Tile::split(
-            SplitLayout::Tabbed,
-            vec![
-                Tile::split(
-                    SplitLayout::Cols,
-                    vec![Tile::leaf("bots"), Tile::leaf_named(None, src)],
-                ),
-                Tile::leaf_named(None, hidden),
-            ],
-        );
-        if let Tile::Split { focused, .. } = &mut t {
-            *focused = 0;
-        }
-        let needs = visible_needs(&t);
-        assert_eq!(needs.routes, vec!["/bots".to_string()]);
-        assert_eq!(
-            needs.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["books"],
-            "the hidden tab's source is not started just by existing"
-        );
-        // The thin wrapper agrees with the walk it delegates to.
-        assert_eq!(visible_routes(&t), needs.routes);
-
-        if let Tile::Split { focused, .. } = &mut t {
-            *focused = 1;
-        }
-        let needs = visible_needs(&t);
-        assert!(needs.routes.is_empty());
-        assert_eq!(
-            needs.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["ledger"]
-        );
-    }
-
+ 
     #[test]
     fn drain_folds_results_and_reports_change() {
         // The channel works without a running runtime; send directly.
@@ -597,53 +533,4 @@ mod tests {
         );
     }
 
-    /// **The pane's ⟳ interval reaches the driver.**
-    ///
-    /// The widget stores `refresh` as a spelling (`30s`), the driver sleeps a
-    /// `Duration`, and four things sit between them: the need collector here,
-    /// `Source::config`, `interval_of` and `interval_secs`. A break anywhere
-    /// along that chain leaves a pane whose ⟳ field says one thing and whose
-    /// poller does another — visible only by watching a clock, which is why it
-    /// is asserted here instead.
-    #[test]
-    fn the_panes_refresh_interval_reaches_the_drivers_sleep() {
-        use crate::console::sources::Source;
-        use crate::console::tile::WidgetSpec;
-
-        let mut spec = WidgetSpec::new("data");
-        spec.config
-            .insert("source".into(), serde_json::json!("books"));
-        spec.config.insert("sql".into(), serde_json::json!("SELECT 1"));
-        spec.config.insert("refresh".into(), serde_json::json!("30s"));
-        let tree = Tile::Leaf {
-            id: 1,
-            name: None,
-            widget: spec,
-        };
-
-        let mut routes = BTreeSet::new();
-        let mut sources = BTreeSet::new();
-        collect(&tree, &mut routes, &mut sources);
-        let need = sources
-            .iter()
-            .find(|n| n.name == "books")
-            .expect("the pane asked for its source");
-        assert_eq!(need.refresh.as_deref(), Some("30s"), "the SPELLING survives");
-        assert_eq!(need.query.as_deref(), Some("SELECT 1"));
-
-        // And the spelling becomes the driver's sleep.
-        let src = Source {
-            name: "books".into(),
-            kind: "http".into(),
-            dsn: "http://x".into(),
-            ..Default::default()
-        };
-        let cfg = src.config(need.query.as_deref(), need.refresh.as_deref());
-        assert_eq!(
-            cfg.every,
-            std::time::Duration::from_secs(30),
-            "the driver sleeps what the ⟳ field says, not the default"
-        );
-        assert_eq!(cfg.query, "SELECT 1", "and runs the pane's own query");
-    }
-}
+ }

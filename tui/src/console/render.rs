@@ -947,13 +947,16 @@ mod tests {
             vec![
                 Tile::split(
                     SplitLayout::Cols,
-                    vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                    vec![Tile::leaf("health"), Tile::leaf("health")],
                 )
                 .named("monitor"),
-                Tile::leaf("alerts").named("risk"),
+                // A DIFFERENT kind, so the two tabs are tellable apart by what
+                // they draw — the border carries no name, and two panes of one
+                // kind cannot show that the inactive one stayed unrendered.
+                Tile::leaf("perf").named("risk"),
             ],
         );
-        // focus the first tab (monitor), first pane (bots)
+        // focus the first tab (monitor)
         if let Tile::Split { focused, .. } = &mut t {
             *focused = 0;
         }
@@ -964,17 +967,16 @@ mod tests {
         );
         // Panes are identified by the CONTENT they draw, not by a name on the
         // border — the border no longer carries one.
-        assert!(
-            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
-            "both panes drew their own content: {frame}"
+        // The focused tab's two panes both drew…
+        assert_eq!(
+            frame.matches("COMPONENT").count(),
+            2,
+            "both panes of the focused tab: {frame}"
         );
+        // …and the INACTIVE tab's body did not.
         assert!(
-            !frame.contains("bots"),
-            "the pane's name is not repeated on its border: {frame}"
-        );
-        assert!(
-            !frame.contains("alerts"),
-            "inactive tab body not drawn: {frame}"
+            !frame.contains("VALUE"),
+            "the unfocused tab's body is not drawn: {frame}"
         );
     }
 
@@ -982,17 +984,19 @@ mod tests {
     fn split_divides_space_and_marks_focus() {
         let mut t = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("health")],
         );
         if let Tile::Split { focused, .. } = &mut t {
-            *focused = 1; // focus runs
+            *focused = 1; // focus the right-hand pane
         }
         let frame = draw(&t, 100, 12);
-        // Both leaves rendered as bordered boxes. Identified by their own
-        // headers: the border carries no name.
-        assert!(
-            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
-            "{frame}"
+        // BOTH leaves rendered as bordered boxes. The two panes are the same
+        // kind, so they are counted rather than named — the header appearing
+        // twice is what says the split drew two of them.
+        assert_eq!(
+            frame.matches("COMPONENT").count(),
+            2,
+            "both halves of the split drew: {frame}"
         );
         assert!(
             frame.contains('┌') || frame.contains('│'),
@@ -1041,14 +1045,14 @@ mod tests {
     #[test]
     fn a_container_theme_override_reaches_its_subtree_and_stops_there() {
         let tinted = Color::Rgb(255, 0, 255);
-        let mut left = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots")]);
+        let mut left = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health")]);
         if let Tile::Split { config, .. } = &mut left {
             config.insert(
                 "theme".into(),
                 serde_json::json!({"text": "#ff00ff", "muted": "#ff00ff"}),
             );
         }
-        let t = Tile::split(SplitLayout::Cols, vec![left, Tile::leaf("runs")]);
+        let t = Tile::split(SplitLayout::Cols, vec![left, Tile::leaf("health")]);
 
         let buf = draw_buf(&t, Theme::dark(), 100, 12);
         let left_colors = fg_colors(&buf, 1, 48);
@@ -1069,14 +1073,14 @@ mod tests {
     fn a_nested_override_wins_over_the_one_it_inherits() {
         let outer_tint = Color::Rgb(255, 0, 255);
         let inner_tint = Color::Rgb(0, 255, 0);
-        let mut inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("runs")]);
+        let mut inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health")]);
         if let Tile::Split { config, .. } = &mut inner {
             config.insert(
                 "theme".into(),
                 serde_json::json!({"text": "#00ff00", "muted": "#00ff00"}),
             );
         }
-        let mut outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots"), inner]);
+        let mut outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         if let Tile::Split { config, .. } = &mut outer {
             config.insert(
                 "theme".into(),
@@ -1165,7 +1169,7 @@ mod tests {
         theme.border_focus_only = false;
         let t = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("health")],
         );
 
         let (frame, hits) = draw_hits(&t, &theme, 100, 12);
@@ -1190,7 +1194,7 @@ mod tests {
     /// inherited — and says nothing, every frame, on purpose.
     #[test]
     fn an_unreadable_override_falls_back_rather_than_failing_the_frame() {
-        let mut t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        let mut t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]);
         if let Tile::Split { config, .. } = &mut t {
             config.insert("theme".into(), serde_json::json!({"nonsense": 3}));
         }
@@ -1232,7 +1236,7 @@ mod tests {
     fn only_the_focused_pane_draws_its_border() {
         let mut t = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("health")],
         );
         if let Tile::Split { focused, .. } = &mut t {
             *focused = 1;
@@ -1254,10 +1258,7 @@ mod tests {
             .expect("a corner is drawn");
         assert!(corner >= 50, "the FOCUSED pane is the framed one: {frame}");
         // Both panes still drew their content.
-        assert!(
-            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
-            "{frame}"
-        );
+        assert_eq!(frame.matches("COMPONENT").count(), 2, "{frame}");
 
         // Turning it off puts a frame back around every pane, for an operator
         // who wants the lattice.
@@ -1276,7 +1277,7 @@ mod tests {
     fn an_unframed_pane_keeps_the_content_area_a_framed_one_has() {
         let mut t = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("health")],
         );
         let theme = Theme::dark();
 
@@ -1313,18 +1314,18 @@ mod tests {
     /// it safe.
     #[test]
     fn a_live_pane_keeps_its_frame_when_it_is_not_focused() {
-        let mut live = crate::console::tile::WidgetSpec::new("bots");
+        let mut live = crate::console::tile::WidgetSpec::new("health");
         live.config
             .insert("mode".into(), serde_json::Value::String("LIVE".into()));
         let mut t = Tile::split(
             SplitLayout::Cols,
             vec![
                 Tile::Leaf {
-                    id: Tile::leaf("bots").id(),
+                    id: Tile::leaf("health").id(),
                     name: None,
                     widget: live,
                 },
-                Tile::leaf("runs"),
+                Tile::leaf("health"),
             ],
         );
         if let Tile::Split { focused, .. } = &mut t {
@@ -1349,25 +1350,25 @@ mod tests {
     #[test]
     fn only_live_earns_a_word_on_the_frame() {
         // A money-path widget with an empty snapshot: no broker, so Testing.
-        let t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        let t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]);
         let (frame, _) = draw_hits(&t, &Theme::dark(), 60, 10);
         assert!(!frame.contains("TEST"), "no tag for the calm state: {frame}");
 
         // The amber tint is what remains of it, and it costs no header.
-        let mut declared = crate::console::tile::WidgetSpec::new("bots");
+        let mut declared = crate::console::tile::WidgetSpec::new("health");
         declared
             .config
             .insert("mode".into(), serde_json::Value::String("TEST".into()));
         assert_eq!(declared_mode(&declared), Some(DataMode::Testing));
 
         // LIVE still says so, in words.
-        let mut live = crate::console::tile::WidgetSpec::new("bots");
+        let mut live = crate::console::tile::WidgetSpec::new("health");
         live.config
             .insert("mode".into(), serde_json::Value::String("LIVE".into()));
         let t = Tile::split(
             SplitLayout::Cols,
             vec![Tile::Leaf {
-                id: Tile::leaf("bots").id(),
+                id: Tile::leaf("health").id(),
                 name: None,
                 widget: live,
             }],
@@ -1388,9 +1389,9 @@ mod tests {
         let t = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named(names[0]),
-                Tile::leaf("runs").named(names[1]),
-                Tile::leaf("alerts").named(names[2]),
+                Tile::leaf("health").named(names[0]),
+                Tile::leaf("health").named(names[1]),
+                Tile::leaf("health").named(names[2]),
             ],
         );
         let mut stacked = t.clone();
@@ -1435,7 +1436,7 @@ mod tests {
             stacked_frame
                 .lines()
                 .skip(rows[2] + 1)
-                .any(|l| l.contains("INSTRUMENT")),
+                .any(|l| l.contains("COMPONENT")),
             "the focused child's body is below the stack: {stacked_frame}"
         );
     }
@@ -1485,7 +1486,7 @@ mod tests {
     #[test]
     fn tab_hit_boxes_do_not_reach_past_their_strip() {
         let kids: Vec<Tile> = (0..6)
-            .map(|i| Tile::leaf("bots").named(format!("a-long-tab-name-{i}")))
+            .map(|i| Tile::leaf("health").named(format!("a-long-tab-name-{i}")))
             .collect();
         // A narrow strip: the labels cannot all fit.
         let area = Rect::new(0, 0, 30, 1);
@@ -1504,8 +1505,8 @@ mod tests {
     #[test]
     fn tab_hit_boxes_follow_the_layout_and_measure_in_columns() {
         let kids = vec![
-            Tile::leaf("bots").named("monitor"),
-            Tile::leaf("runs").named("history"),
+            Tile::leaf("health").named("monitor"),
+            Tile::leaf("health").named("history"),
         ];
         let area = Rect::new(0, 0, 60, 10);
 
@@ -1526,8 +1527,8 @@ mod tests {
         // is characters, and a hit map counting characters puts every box after
         // it out of step with what was drawn.
         let wide = vec![
-            Tile::leaf("bots").named("监控盘"),
-            Tile::leaf("runs").named("risk"),
+            Tile::leaf("health").named("监控盘"),
+            Tile::leaf("health").named("risk"),
         ];
         let boxes = tab_hit_boxes(&wide, area, false);
         let drawn = super::super::text::cols(&tab_label(&wide[0], 0)) as u16 + 2;
@@ -1539,14 +1540,14 @@ mod tests {
         assert!(boxes[1].0 > boxes[0].1, "and the next starts after it");
 
         // A stack never takes the whole pane: the focused child needs a body.
-        let many: Vec<Tile> = (0..9).map(|i| Tile::leaf("bots").named(format!("p{i}"))).collect();
+        let many: Vec<Tile> = (0..9).map(|i| Tile::leaf("health").named(format!("p{i}"))).collect();
         let cramped = tab_hit_boxes(&many, Rect::new(0, 0, 60, 4), true);
         assert_eq!(cramped.len(), 3, "titles never fill the pane: {cramped:?}");
     }
 
     #[test]
     fn too_small_shows_marker() {
-        let frame = draw(&Tile::leaf("bots"), 4, 2);
+        let frame = draw(&Tile::leaf("health"), 4, 2);
         assert!(frame.contains('▢'), "{frame}");
     }
 
@@ -1560,7 +1561,7 @@ mod tests {
         assert!(danger(DataMode::Paper) > danger(DataMode::Testing));
         assert!(danger(DataMode::Testing) > danger(DataMode::Other));
 
-        let mut spec = crate::console::tile::WidgetSpec::new("bots");
+        let mut spec = crate::console::tile::WidgetSpec::new("health");
         for (word, want) in [
             ("TRAIN", DataMode::Testing),
             ("TEST", DataMode::Testing),

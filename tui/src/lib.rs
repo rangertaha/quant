@@ -6,7 +6,7 @@
 //! store, or the auth database, because the crate that knows how to do those
 //! things is not a dependency (see Cargo.toml).
 //!
-//! **Why a library at all**, for a crate whose product is two binaries: without
+//! **Why a library at all**, for a crate whose product is a binary: without
 //! one, `dead_code` cannot see `#[cfg(test)]` usage. Every item a module exposes
 //! and only its own tests exercise reads as dead, which forces blanket
 //! `allow(dead_code)` markers — and a blanket allow is a place a genuinely
@@ -14,9 +14,8 @@
 //! lint means what it says again. It also makes `cargo test -p quant-tui --lib`
 //! work, so a filtered test run no longer has to name a binary target.
 //!
-//! The binaries are thin: `quantui` parses arguments and calls
-//! [`console::tiling::run`]; `quantui-mock` is a development server that shares
-//! none of this and stays entirely binary-local.
+//! The binary is thin: `quantui` parses arguments and calls
+//! [`console::tiling::run`].
 
 pub mod client;
 pub mod console;

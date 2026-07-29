@@ -69,6 +69,14 @@ pub struct Service {
     /// loss from an old one it has already reported.
     dropped_seen: u64,
     last_row_at: Option<Instant>,
+    /// When this service was spawned — the observable that says whether `sync`
+    /// RESTARTED it or left it alone.
+    ///
+    /// `#[cfg(test)]` because that is the whole truth: nothing in production
+    /// reads it, and a field carried for a test should say so rather than be
+    /// silenced with an allow. `uptime()` used to read it and was itself
+    /// unused; both went when the widget that displayed it did.
+    #[cfg(test)]
     started_at: Instant,
     /// What the driver has SAID since the UI last drained it — see
     /// [`Note::Said`]. Bounded at [`SAID_CAP`].
@@ -120,11 +128,6 @@ impl Service {
     pub fn quiet_for(&self) -> Option<Duration> {
         self.last_row_at.map(|t| t.elapsed())
     }
-    /// How long it has been up.
-    pub fn uptime(&self) -> Duration {
-        self.started_at.elapsed()
-    }
-
     /// Ask it to stop. The driver sees `cancel` and returns; the service stays
     /// in the table showing [`State::Stopped`] with its last rows, because a
     /// stopped source that vanishes from the list looks like one that was never
@@ -267,8 +270,9 @@ impl Supervisor {
             dropped: Arc::clone(&dropped),
             dropped_seen: 0,
             last_row_at: None,
-            said: std::collections::VecDeque::new(),
+            #[cfg(test)]
             started_at: Instant::now(),
+            said: std::collections::VecDeque::new(),
             rx,
             cancel: cancel_tx,
             state: State::Starting,
@@ -656,6 +660,7 @@ mod tests {
             name.to_string(),
             Service {
                 said: std::collections::VecDeque::new(),
+                started_at: Instant::now(),
                 cfg: cfg.clone(),
                 state: State::Starting,
                 table: crate::console::table::Table::new(info.columns, Vec::new()),
@@ -663,7 +668,6 @@ mod tests {
                 dropped: Arc::clone(&dropped),
                 dropped_seen: 0,
                 last_row_at: None,
-                started_at: Instant::now(),
                 rx,
                 cancel: cancel_tx,
             },

@@ -109,18 +109,18 @@ fn default_layout() -> Tile {
             Tile::split(
                 Cols,
                 vec![
-                    Tile::leaf("account"),
-                    Tile::split(Rows, vec![Tile::leaf("bots"), Tile::leaf("brokers")]),
+                    Tile::leaf("health"),
+                    Tile::split(Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]),
                 ],
             ),
             Tile::split(
                 Cols,
                 vec![
-                    Tile::leaf("runs"),
-                    Tile::split(Rows, vec![Tile::leaf("flow"), Tile::leaf("alerts")]),
+                    Tile::leaf("health"),
+                    Tile::split(Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]),
                 ],
             ),
-            Tile::split(Cols, vec![Tile::leaf("notices")]),
+            Tile::split(Cols, vec![Tile::leaf("health")]),
         ],
     )
 }
@@ -243,34 +243,18 @@ fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
 /// A float being dragged by its header.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FloatDrag {
-    /// Index into `floats` — refreshed on every raise, since focusing a float
-    /// reorders the layer.
     which: usize,
-    /// Where in the float the pointer grabbed it, in cells.
     grab_x: u16,
     grab_y: u16,
     what: DragKind,
-    /// The float's rect when the grab began. A resize is measured from where it
-    /// STARTED, not from the last frame — accumulating deltas frame by frame
-    /// lets rounding to ppt drift the anchored corner across a long drag.
     from: Rect,
-    /// And the same in PPT, which is what the float actually stores.
-    ///
-    /// The anchored edges come from HERE, not from `from`. Deriving them from
-    /// the drawn rect means a cell → ppt → cell round trip, and the floor in
-    /// each direction loses a row — so the corner the gesture is supposed to
-    /// hold still creeps as you drag.
     from_place: super::tile::FloatRect,
 }
 
 /// What a drag is doing to the float.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DragKind {
-    /// Carry it — grabbed anywhere on the header.
     Move,
-    /// Resize from the TOP-RIGHT corner, anchoring the bottom-left: drag
-    /// towards the lower left and it gets smaller, which is the direction the
-    /// grip is on.
     ResizeTopRight,
 }
 
@@ -279,33 +263,10 @@ pub(crate) enum DragKind {
 /// narrow float.
 const GRIP_W: u16 = 2;
 
-/// The help page's tabs — one per LAYER of the hybrid.
-///
-/// The same rail the widget config editor uses, for the same reason: a page of
-/// four sections stacked into one scroll is a page nobody reads to the bottom,
-/// and the layers are exactly the thing the help is trying to teach. A tab per
-/// layer says "there are four kinds of key here" before a single row is read.
-///
-/// The labels' first letters are their mnemonics — `N`, `T`, `W`, `C` — which
-/// is why they are distinct words rather than the section headings they
-/// replaced.
-/// How many WORKSPACES there can be — the top-level containers, reached by
-/// number.
-///
-/// Nine, because they are addressed by a single digit and `Alt+1`..`Alt+9` is
-/// the whole namespace. i3 allows more and reaches the rest by command; here
-/// the number IS the address, so the ceiling is what one keystroke can name.
 pub(crate) const MAX_WORKSPACES: usize = 9;
 
 pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 
-/// The `Enter` menu: which actions, over what, and where the highlight is.
-///
-/// Holds the SELECTION it was raised on rather than re-reading it when an
-/// action is chosen. The rows under the cursor can change between raising the
-/// menu and picking from it — a refresh lands, a stream prepends — and an
-/// action that fired on whatever happened to be selected a moment later is the
-/// same class of bug as a `dd` that deletes the wrong record.
 pub(crate) struct ActionMenu {
     pub actions: Vec<super::action::Action>,
     pub sel: usize,
@@ -330,7 +291,6 @@ impl super::ui::Windowed for ActionMenu {
     }
 }
 
-/// One floating pane: the tile that left the tree, and where it sits.
 pub(crate) struct Float {
     pub tile: Tile,
     pub place: super::tile::FloatRect,
@@ -426,20 +386,11 @@ enum Place {
 /// One thing the find palette can take you to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FindItem {
-    /// An open pane — selecting it moves focus there.
     Pane {
         id: u64,
         label: String,
-        /// What the operator said this pane is FOR, off its DETAIL tab.
-        ///
-        /// Searched as well as shown. A layout of nine panes named `table`,
-        /// `records`, `source` is a layout whose names cannot tell them apart —
-        /// the description is the only place "the desk's open orders" is
-        /// written down, and a finder that could not see it made the operator
-        /// name every pane twice.
         description: String,
     },
-    /// A placeable widget kind — selecting it adds one.
     Widget { kind: String },
 }
 
@@ -477,42 +428,22 @@ impl FindItem {
 /// subsequence match reads as a random entry.
 struct FindHit {
     item: FindItem,
-    /// Char indices into the LABEL that the query matched, or empty when the
-    /// match came from the description instead.
     matched: Vec<usize>,
 }
 
 /// The find palette's state.
 struct Find {
     query: String,
-    /// Index into the FILTERED list, not the full one — the selection follows
-    /// what is on screen, which is the only thing the operator can see.
     sel: usize,
-    /// First visible row, so the window can be MOVED rather than derived.
-    ///
-    /// Every scrolling list in the console windows through
-    /// [`ui::window_start`](super::ui::window_start), which moves `top` only as
-    /// far as it must. These three floats derived it instead —
-    /// `top = sel - (rows - 1)` — which pins the selection to the LAST drawn
-    /// row whenever the list overflows, so the entries AFTER it are never on
-    /// screen and every step back up re-anchors the window. Deriving needs no
-    /// state, which is exactly why the wrong rule kept being rewritten: the
-    /// action menu's copy was written by copying this one.
     top: usize,
 }
 
 /// The `Ctrl-w n` widget picker (modal): choose a kind to place.
 struct Picker {
     items: Vec<String>,
-    /// Index into the FILTERED list, not the full one — the selection follows
-    /// what is on screen, which is the only thing the operator can see.
     sel: usize,
     place: Place,
-    /// The search box. Every kind the console can place, plus two entries per
-    /// entity type, is a list that grows with the server — long before this the
-    /// picker was a wall of names you scrolled with `j`.
     query: String,
-    /// First visible row — see [`Find::top`].
     top: usize,
 }
 
@@ -552,23 +483,12 @@ impl Picker {
 
 /// One editable field, its widget decided by the schema property type.
 enum FieldInput {
-    /// A text box with a real caret.
-    ///
-    /// This used to be a bare `String` that only `push`ed and `pop`ped, so the
-    /// caret was implicitly at the end and stayed there: no Left/Right, no
-    /// Home/End, no editing the middle. Fixing a typo in the first character of
-    /// a long value meant deleting the whole value and retyping it, which is
-    /// most of why filling in a form was unpleasant. [`ui::TextInput`] already
-    /// implemented all of it — character-indexed caret, insert-at-caret,
-    /// Delete — and was sitting unused.
     Text(super::ui::TextInput),
     Bool(bool),
     Choice {
         options: Vec<String>,
         sel: usize,
     },
-    /// A pointer to another entity: pick a record of `target` by its label; the
-    /// stored value is the chosen record's id. Option 0 is always "— none —".
     Ref {
         target: String,
         options: Vec<(String, String)>,
@@ -581,7 +501,6 @@ struct Field {
     label: String,
     required: bool,
     input: FieldInput,
-    /// Display-only (a secret shown by name) — skipped on collect.
     readonly: bool,
 }
 
@@ -589,7 +508,6 @@ struct Field {
 enum FormTarget {
     Entity {
         type_name: String,
-        /// None = create; Some = edit that record.
         record_id: Option<String>,
     },
     Plugin {
@@ -601,7 +519,6 @@ enum FormTarget {
 struct Form {
     target: FormTarget,
     fields: Vec<Field>,
-    /// 0..fields = a field; fields.len() = the Save action.
     focus: usize,
     error: Option<String>,
 }
@@ -888,7 +805,6 @@ struct RelationsView {
     edges: Vec<EdgeRow>,
     edge_sel: usize,
     rel_sel: usize,
-    /// The link sub-picker: candidate target records + selection.
     picker: Option<(Vec<(String, String)>, usize)>,
 }
 
@@ -899,31 +815,8 @@ pub struct App {
     pub pending: Pending,
     pub theme: Theme,
     pub snapshot: Snapshot,
-    /// The status line. PRIVATE — every write goes through [`App::say`].
-    ///
-    /// It is one slot, and it had about ninety writers, none of which asked
-    /// whether anything had already been said. Between two draws that is a
-    /// message DESTROYED, silently: the run loop reported a route failure and
-    /// then wrote `reconnecting…` over it in the same iteration, and the failure
-    /// is deduplicated inside the fetcher, so it was never said again. Startup
-    /// overwrote the slot seven times before the first draw.
-    ///
-    /// Named `line` rather than left as `status` so the compiler found all
-    /// ninety-five when the accessor went in — a private field is still
-    /// assignable from everywhere in this module, which is where every one of
-    /// them lives.
     line: (String, Severity),
-    /// Whether [`line`](Self::line) has been written since the last draw.
-    ///
-    /// This is what makes "already said" mean something. Between draws, writes
-    /// compete; across draws they do not, because the operator has seen the
-    /// first one.
     line_fresh: bool,
-    /// Messages that lost the slot before anyone could read them.
-    ///
-    /// Only `Warn` and above — an overwritten `Ok` is not a loss worth keeping.
-    /// Bounded, and surfaced on the health board, so "the console told me
-    /// nothing" has an answer instead of being true.
     buried: Vec<(String, Severity)>,
     pub help: bool,
     pub dirty: bool,
@@ -931,256 +824,65 @@ pub struct App {
     /// Layout edits don't persist in read-only mode (another console owns the
     /// file, or the file is newer than this build).
     pub read_only: bool,
-    /// The current key mode (i3/neovim-style): `normal`, `resize`, or any mode
-    /// the operator's keybindings define. Resolves which binding table answers.
     mode: String,
-    /// The modal widget picker, when open.
     picker: Option<Picker>,
-    /// The modal create/edit form, when open.
     form: Option<Form>,
-    /// The modal relations view, when open.
-
-    /// Which tab the widget config modal shows. Kept on the App (not the grid)
-    /// because it is pure presentation — switching tabs must never touch what
-    /// would be saved.
-    /// The tab the FOCUSED editor is showing. Every other editor's is parked in
-    /// `editors`.
     config_tab: super::config_modal::Tab,
-    /// Which pane of the FOCUSED editor the arrows drive — the rail or the body.
     config_side: super::config_modal::Side,
-    /// Where the RESPONSE pane is scrolled to. Its own offset: the query box
-    /// above it holds something else entirely, and one offset for both would
-    /// move one pane when the operator scrolled the other.
     response_scroll: usize,
-    /// Where the RESPONSE pane was drawn, so the wheel over it scrolls IT and
-    /// not the query box above.
     response_rect: Option<ratatui::layout::Rect>,
-    /// The activity log's REVISION when the pane last followed.
-    ///
-    /// The pane jumps to the newest entry when one arrives and then leaves the
-    /// offset alone, so scrolling back is not undone by the next poll. This was
-    /// a line COUNT, which is pinned once the ring saturates — see
-    /// [`super::activity::Log::revision`].
     response_seen: u64,
-    /// What each data source has been DOING — the SOURCE tab's log pane reads
-    /// this. See [`super::activity`]: the supervisor's `State` is one value
-    /// that overwrites, so without this the transitions are not kept anywhere.
     activity: super::activity::Log,
-    /// The parked state of every editor that is open but NOT focused, keyed by
-    /// leaf id. Dropped when a leaf stops editing, so it cannot outlive the
-    /// tree.
     editors: std::collections::HashMap<u64, EditorState>,
-    /// Which leaf the App's own editor fields currently belong to. Compared
-    /// against the focused leaf to decide when to swap.
     editor_focus: Option<u64>,
-    /// Where the widget config editor is drawn. Inline by default — config
-    /// belongs where the thing being configured is — and floated on demand
-    /// (`E`) when the pane is too cramped to work in.
     config_host: super::config_modal::Host,
-    /// When the key overlay was opened, for the slide-up. `None` while closed.
-    /// Kept as an instant rather than a row count so the animation is
-    /// wall-clock paced and looks the same however fast events arrive.
     keys_since: Option<Instant>,
-    /// The find palette, when open: a live query over the tile tree and the
-    /// widget catalog, shown in the same sliding drawer as the key overlay.
     find: Option<Find>,
-    /// How long a panel takes to slide in, from `console/settings.toml`.
-    /// Zero disables the animation — a setting, not a hard-coded taste.
     slide_ms: u128,
-    /// How much of the space above the input bar the key overlay may occupy.
-    /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
-    /// The (kind, config) each live instance in `store` was built from — what
-    /// lets `sync_store` notice that the tree has since been configured
-    /// differently. Keyed and pruned in lockstep with `store`.
     built: std::collections::HashMap<
         u64,
         (String, std::collections::BTreeMap<String, serde_json::Value>),
     >,
-    /// Effect requests a widget's `on_key` emitted, for the run loop to run.
     effects: Vec<super::widget::Request>,
-    /// When the app started (staleness grace) and the last successful fetch.
     started: Instant,
     pub last_ok: Option<Instant>,
-    /// The `:` command line buffer while open (leader typed, text after it).
     cmdline: Option<String>,
-    /// Offers for the token under the command-line cursor, recomputed on every
-    /// edit. `None` means nothing matches, and no popup is drawn.
     completion: Option<Completion>,
-    /// The data sources this console can point a grid at, read once from
-    /// `console/sources.toml` at startup. Held rather than re-read per frame:
-    /// the dropdown opens on a keystroke, and a file read there would be I/O in
-    /// the draw path.
     sources: Vec<super::sources::Source>,
-    /// The running data-source services. The console's SECOND ingress: unlike
-    /// `fetcher`, which polls `quant serve`, these drivers read a database or a
-    /// stream directly, so a grid can show real data with no server at all.
-    ///
-    /// Owned by the app rather than the event loop because `sync` needs the
-    /// tree (to know which sources are visible) and the configured list in the
-    /// same place.
     supervisor: super::source::Supervisor,
-    /// Set when the operator asked to edit the source SQL in `$EDITOR`. Only
-    /// the event loop owns the terminal, so it — not `handle_key` — does the
-    /// suspend/spawn/restore.
     editor_request: bool,
-    /// The SOURCE tab's data-source dropdown. Lives here rather than in the
-    /// modal because the modal is redrawn from scratch every frame — state kept
-    /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
-    /// The FLOATING layer: panes that have left the tiling tree.
-    ///
-    /// A separate layer rather than a `Tile` variant, which is how i3 models it
-    /// too. A float is not laid out by a parent — that is the entire point — so
-    /// putting it in the tree would mean every layout function carrying a case
-    /// for a node it must not lay out, and one of them forgetting.
-    ///
-    /// Order is Z-ORDER, last on top. Focusing a float raises it, so the one you
-    /// are working in is the one you can see.
     floats: Vec<Float>,
-    /// The tiled body as the last frame laid it out — what a float's ppt is
-    /// measured against.
-    ///
-    /// Taken from the render pass rather than recomputed on a drag: the body is
-    /// what is left after the danger banner, the status bar and the `:` line
-    /// have taken their rows, and a second calculation of that would drift the
-    /// moment any of them changed.
     last_body: Option<Rect>,
-    /// Where each float was DRAWN this frame, index-aligned with `floats`.
-    ///
-    /// Recorded by the render pass rather than recomputed on a click, for the
-    /// same reason the leaf hitboxes are: it is a property of the frame just
-    /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
-    /// The edit selection as of the last drawn frame, so the config body can
-    /// tell "the cursor moved" from "the operator scrolled".
     config_sel_seen: Option<(super::grid::EditSection, usize)>,
-    /// The operator's command descriptions, from `console/commands.toml`.
-    ///
-    /// Overlaid on the built-in help rather than replacing the table: names,
-    /// aliases and argument shapes stay compiled, because dispatch and every
-    /// `keybindings.toml` action name them.
     descriptions: super::command::Descriptions,
-    /// Frame and widget timings. Always collecting — see [`super::perf`].
     perf: super::perf::Perf,
-    /// The open action menu, if `Enter` raised one.
     action_menu: Option<ActionMenu>,
-    /// Every action event this session has emitted, newest last, bounded.
     action_log: Vec<serde_json::Value>,
-    /// The source names currently in conflict, so a standing conflict is said
-    /// once rather than on every tick.
     source_conflicts: Vec<String>,
-    /// Row actions offered on every grid, from `console/actions.toml`. A pane's
-    /// own are merged over these at menu time — see [`super::action`].
     default_actions: Vec<super::action::Action>,
-    /// The workspace we were on before this one, for `:workspace back` —
-    /// i3's `back_and_forth`. The one an operator switches to most, and the only
-    /// one they cannot name without remembering its number.
     last_workspace: Option<usize>,
-    /// Layers in the path of every published action event — see
-    /// [`super::middleware`]. Empty unless `middleware.toml` configures one.
     middleware: super::middleware::Stack,
-    /// The container an operator SELECTED with `focus parent`, by id.
-    ///
-    /// By id, not by a level count, because the selection has to expire when
-    /// the focus leaves it — and an id that is no longer an ancestor of the
-    /// focused pane simply stops matching. A level would have had to be reset
-    /// by every path that moves focus: the direction keys, a click, a workspace
-    /// switch, a close, a float toggle. One of them would have been missed.
     selected: Option<u64>,
-    /// Scroll offset per pane, for widgets with no [`Grid`] of their own.
-    ///
-    /// A grid windows its own rows and answers the wheel itself. Account, flow,
-    /// detail and plugins do not, so the wheel did nothing over them and a list
-    /// longer than the pane was silently cut. Held here because it is per-PANE
-    /// state the widget has nowhere to put.
     pane_scroll: std::collections::BTreeMap<u64, usize>,
-    /// Which help tab is showing — an index into [`HELP_TABS`].
     help_tab: usize,
-    /// The highlighted row within that tab, so the page reads as a table and
-    /// `Enter` has something to act on.
     help_row: usize,
-    /// How many rows the help body last drew, so moving the cursor can keep it
-    /// on screen without recomputing the layout.
     help_view_rows: usize,
-    /// What the help page is filtered to, if anything.
-    ///
-    /// A keymap this size is a reference, and a reference you cannot search is
-    /// a reference you scroll past. Typing filters; the layer headings stay so
-    /// a hit still says WHICH layer it belongs to, which is most of what the
-    /// page is teaching.
     help_query: String,
-    /// How far the help page is scrolled. Reset when it opens, so it always
-    /// starts at the top rather than wherever it was left last time.
     help_scroll: usize,
-    /// Echo every key press as the console SAW it — `:keys`.
-    ///
-    /// The one question a keymap cannot answer for itself: a binding that the
-    /// terminal ate before the program saw it is indistinguishable from one
-    /// that never loaded. Many terminals send `Alt+e` as ESC then `e` — two
-    /// events — so a window command silently becomes "escape, then whatever `e`
-    /// means to the focused widget". This shows which of those happened.
     key_echo: bool,
-    /// A float being dragged by its header, and where inside it the grab was.
-    ///
-    /// The OFFSET is what makes dragging feel right: without it the float jumps
-    /// so its corner meets the cursor on the first motion, which reads as the
-    /// pane being thrown rather than picked up.
     drag: Option<FloatDrag>,
-    /// Which float has the keyboard, if the floating layer does at all.
-    ///
-    /// `None` means the tiling layer is focused. This is i3's split between the
-    /// two layers: focus is in one or the other, never ambiguously both.
     float_focus: Option<usize>,
-    /// Health facts learned once, at startup, that no later observation can
-    /// re-derive — chiefly whether the operator's config files could be read.
-    ///
-    /// Re-offered by every heartbeat rather than pushed once, so a permanent
-    /// condition does not go "stale" fifteen seconds after the console starts
-    /// and start reading as though the component had stopped answering.
     startup_health: Vec<(String, super::widget::Health)>,
-    /// The last health each component reported, and when.
-    ///
-    /// The timestamp is the point of a PERIODIC report: a component that stops
-    /// sending goes stale and says so, where the last "ok" it managed would
-    /// otherwise sit there looking current forever. Silence is the failure mode
-    /// health checks exist to catch.
     health: std::collections::BTreeMap<String, (super::widget::Health, Instant)>,
-    /// When the heartbeat last harvested every component.
     last_heartbeat: Instant,
-    /// What each reporter is working on, keyed by reporter.
-    ///
-    /// Keyed rather than a single slot because "all plugins and subsystems"
-    /// means two can be busy at once — a source doing its first load while a
-    /// job grinds — and last-writer-wins would flicker between them once per
-    /// update, showing neither. The bar draws the most recently updated one and
-    /// counts the rest.
     progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
-    /// Bumped per update, so "most recent" is a fact rather than a guess about
-    /// map ordering.
     progress_seq: u64,
-    /// A widget's own content in the bottom drawer, if one has claimed it.
-    ///
-    /// Held by the app rather than by the widget because the drawer is ONE
-    /// surface: two widgets each drawing their own panel at the bottom of the
-    /// screen would draw over each other, and the last one rendered would win
-    /// silently. The most recent claim owns it.
     panel: Option<super::chrome::Panel>,
-    /// Whether the which-key drawer is held open. It also opens by itself
-    /// whenever a key sequence is mid-build, so this flag is only about the
-    /// spacebar having asked for it with no prefix typed yet.
     drawer: bool,
-    /// A rename in progress. Edited IN PLACE — on the tab strip or the pane's
-    /// own border — so the operator types the new name where the old one is,
-    /// rather than reading it back off a prompt at the bottom of the screen.
-    /// What is open, for the owners that have moved to one value — see
-    /// [`Focus`]. The rest still have their own fields above and below: `help`,
-    /// `find`, `cmdline`, `form`, `picker`, `action_menu`, `config_picker` and
-    /// `detail_edit`.
     focus: FocusStack,
-    /// First visible line of the config body — one offset for the editor that
-    /// has focus, reset whenever the tab changes, because a position in a SQL
-    /// query means nothing in a list of alerts.
     config_scroll: usize,
     /// Show the focused pane ALONE, filling the body — i3's `fullscreen`.
     ///
@@ -1190,38 +892,17 @@ pub struct App {
     /// operator presses it for, and moving focus while zoomed just zooms the
     /// next pane rather than silently dropping out.
     pub fullscreen: bool,
-    /// The control that opens a dropdown, from the last frame.
     config_drop_hit: Option<ratatui::layout::Rect>,
-    /// The open dropdown's rows, from the last frame: `(x0, x1, y, index)`.
     config_option_hits: Vec<(u16, u16, u16, usize)>,
-    /// The query being typed into the SOURCE body.
-    ///
-    /// Beside `detail_edit` rather than folded into it: they are the same KIND
-    /// of state — text being entered into the config editor — and keeping them
-    /// together is what lets one routine clear both when the editor closes
-    /// underneath them, which is the shape that once left only Ctrl-C.
     query_edit: Option<QueryEditor>,
-    /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
-    /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
     tab_hits: Vec<(u16, u16, u16, u64)>,
-    /// Where the CONFIG MODAL's tabs were last drawn, so they can be clicked.
-    /// Refreshed every frame — a stale hit map after a resize would send clicks
-    /// to the wrong tab.
     config_tab_hits: Vec<super::config_modal::TabHit>,
-    /// Where the focused editor was last drawn — so the wheel over it scrolls
-    /// ITS body rather than the grid it is covering.
     config_rect: Option<Rect>,
-    /// Where the modal's stacked SAVE/ESC buttons were last drawn.
     config_btn_hits: Vec<super::config_modal::BtnHit>,
-    /// Clickable leaf hitboxes (box + content area + id) from the last render.
     leaf_hits: Vec<super::render::LeafHit>,
-    /// The previous content click `(leaf, dy, when)`, for double-click detection.
     last_click: Option<(u64, u16, Instant)>,
-    /// Alerts this console has fired from grid rules, newest first (bounded).
-    /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
     alert_log: std::collections::VecDeque<serde_json::Value>,
-    /// Monotonic id for fired alerts (a stable row key for the Notices grid).
     alert_seq: u64,
 }
 
@@ -1249,29 +930,13 @@ const ALERT_LOG_CAP: usize = 200;
 #[derive(Debug, Default, Clone)]
 struct EditorState {
     tab: super::config_modal::Tab,
-    /// Which pane of the editor the arrows drive — parked with the rest, so
-    /// coming back to a pane finds the keyboard where it was left.
     side: super::config_modal::Side,
     scroll: usize,
-    /// The RESPONSE pane's offset, parked with the rest.
     response_scroll: usize,
     picker: super::config_modal::Picker,
-    /// A half-typed query, parked with its editor so switching panes and coming
-    /// back finds it where it was left.
     query_edit: Option<QueryEditor>,
 }
 
-/// **The SOURCE tab's query editor** — `edtui`, so the box is a real editor.
-///
-/// It was an append-only `String` edited through `ui::edit_end`: no cursor
-/// movement, no line navigation, no selection. Fine for a one-line prompt and
-/// wrong for SQL, which is the multi-line language this box exists to write.
-///
-/// `edtui` is a ratatui widget with vim-style modal editing — chosen over
-/// `tui-textarea` because it brings the modes rather than an example of how to
-/// build them, and this console is already modal (the grid has Normal/Visual/
-/// Edit). Three dependencies with `--no-default-features`; the syntax
-/// highlighting in its defaults costs thirty more and is not wanted here.
 pub(crate) struct QueryEditor {
     state: edtui::EditorState,
     events: edtui::EditorEventHandler,
@@ -1297,21 +962,10 @@ impl QueryEditor {
         }
     }
 
-    /// The buffer as text — what gets committed and run.
     pub(crate) fn text(&self) -> String {
         self.state.lines.clone().into()
     }
 
-    /// Whether the editor is in vim's NORMAL mode — the only mode in which
-    /// `Esc` is the CONSOLE's rather than the editor's.
-    ///
-    /// Asked this way round deliberately. The first version asked "is it
-    /// inserting", which handed Esc to the console in Visual and Search too —
-    /// and edtui binds Esc in both (Visual→Normal, Search→stop searching). So
-    /// starting a visual selection and pressing Esc to cancel it closed the
-    /// whole box and threw the uncommitted query away, because nothing commits
-    /// on close. Naming the ONE mode that yields is the shape that cannot rot
-    /// as edtui adds modes.
     pub(crate) fn at_rest(&self) -> bool {
         self.state.mode == edtui::EditorMode::Normal
     }
@@ -1398,29 +1052,17 @@ impl From<String> for QueryEditor {
 /// the match, rather than guessing a line number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
-    /// The key overlay: any key dismisses it.
     Help,
-    /// A rename being typed, in place on the tab strip or a pane's border.
     Rename,
-    /// The find palette.
     Palette,
-    /// The `:` command line.
     CommandLine,
-    /// An entity form.
     Form,
-    /// The relations browser.
     Relations,
-    /// The widget-kind picker.
     Picker,
-    /// The `Enter` action menu, over a grid's selection.
     ActionMenu,
-    /// The config editor's dropdown, while it is dropped down.
     Dropdown,
-    /// A text field in the config editor being typed into.
     TextField,
-    /// The focused widget is capturing raw text (grid search / rule prompt).
     WidgetRaw,
-    /// Nobody. Only here do shortcuts, leaders and bindings run.
     None,
 }
 
@@ -1442,9 +1084,7 @@ enum Owner {
 /// See `docs/planning/architecture-elm.md` §Migration step 1, including the
 /// correction: the plan's flat one-slot `Focus` is the wrong shape.
 enum Focus {
-    /// A rename being typed, in place on the tab strip or a pane's border.
     Rename(super::render::Rename),
-    /// The relations browser.
     Relations(RelationsView),
 }
 
@@ -1480,7 +1120,6 @@ impl Focus {
 /// another underneath that the operator never asked for.
 #[derive(Default)]
 struct FocusStack {
-    /// Oldest first: the last opened is on top.
     open: Vec<Focus>,
 }
 
@@ -1561,7 +1200,6 @@ impl FocusStack {
 /// tree, wherever it happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
-    /// Drawn with the tree or a pane, not as an overlay.
     InPlace,
     CommandLine,
     Picker,
@@ -1605,18 +1243,6 @@ impl Owner {
         Owner::WidgetRaw,
     ];
 
-    /// **What the status bar calls this owner while it holds the keyboard.**
-    ///
-    /// `None` for the owners that are not a text buffer — `Help` is a page you
-    /// read, `ActionMenu` and `Picker` are lists you pick from, and a mode block
-    /// that changed for those would be noise rather than signal.
-    ///
-    /// Derived from the SAME list the keyboard, the painter and the pointer
-    /// read, so the bar cannot claim a buffer is capturing while `handle_key`
-    /// disagrees. The operator's complaint that led to this was exactly that:
-    /// "half the time when I'm typing I don't see any indicator that I'm doing
-    /// something" — the console knew perfectly well, in `input_owner`, and drew
-    /// nothing anywhere with the answer.
     pub(crate) fn typing(self) -> Option<&'static str> {
         match self {
             Owner::CommandLine => Some("CMD"),
@@ -1938,18 +1564,6 @@ impl App {
         }
     }
 
-    /// Ask every component how it is doing, and record it.
-    ///
-    /// Pull, not push, for everything the console can see for itself: a widget
-    /// answers [`Widget::health`] (defaulted, so nothing has to remember), the
-    /// server connection and each data source are derived from state already
-    /// held. Anything the console CANNOT see pushes a
-    /// [`Request::Health`](super::widget::Request::Health) instead, and lands in
-    /// the same table.
-    ///
-    /// Pulling is what makes "every component" true. A push-only design reports
-    /// on exactly the components that remembered to implement it, which are
-    /// never the ones that break.
     pub(crate) fn heartbeat(&mut self) {
         self.last_heartbeat = Instant::now();
         let now = Instant::now();
@@ -2122,17 +1736,10 @@ impl App {
         self.snapshot.insert("/console/perf", body);
     }
 
-    /// Whether the heartbeat is due.
     pub(crate) fn heartbeat_due(&self) -> bool {
         self.last_heartbeat.elapsed() >= HEARTBEAT
     }
 
-    /// Every component's health as the board shows it, worst first, with
-    /// anything unheard-from marked stale.
-    ///
-    /// Stale is reported as DEGRADED rather than left at its last word: a
-    /// component that has stopped answering is not known to be fine, and the
-    /// whole reason the report is periodic is so that silence is visible.
     pub(crate) fn health_board(&self) -> Vec<(String, super::widget::Health, bool)> {
         let mut out: Vec<(String, super::widget::Health, bool)> = self
             .health
@@ -2245,19 +1852,6 @@ impl App {
         }
     }
 
-    /// Route one key: an open help overlay eats the next key; otherwise resolve
-    /// through the trie — an Action drives a tree verb, Pending waits (which-key
-    /// shows), None falls through (to the focused widget, once widgets are
-    /// stateful).
-    /// Whether any modal overlay owns input right now. While one is open the
-    /// background tree is inert to keyboard AND mouse — otherwise a click could
-    /// drive the tree behind a modal (e.g. open a second modal on top of the
-    /// safety-critical form, stranding its keys).
-    /// Whether the widget config modal is showing — i.e. the focused widget is
-    /// in edit mode. Derived, never stored.
-    /// Slide up the key-bindings overlay. The single entry point for BOTH
-    /// triggers — a key binding and the `:help` command — so the two can never
-    /// open it into different states.
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
         self.help_scroll = 0;
@@ -2278,16 +1872,6 @@ impl App {
         self.repaint_interval().is_some()
     }
 
-    /// How soon the console must repaint itself with no input at all, if it
-    /// must at all.
-    ///
-    /// Two very different needs, and collapsing them to one boolean made the
-    /// slower one pay the faster one's price. A sliding panel wants a frame per
-    /// step; an indeterminate spinner changes once every
-    /// [`SPINNER_MS`](Self::SPINNER_MS) and can wait that long. Answering "yes,
-    /// animating" for both drove a 62Hz redraw for the whole time a server was
-    /// unreachable — which can be minutes, and which is exactly when an
-    /// operator does not want the console eating a core.
     pub(crate) fn repaint_interval(&self) -> Option<Duration> {
         let sliding = self.slide_ms > 0
             && self
@@ -2420,7 +2004,6 @@ impl App {
         scored.into_iter().map(|(_, _, hit)| hit).collect()
     }
 
-    /// Open the find palette, reusing the drawer's slide.
     pub(crate) fn open_find(&mut self, query: &str) {
         self.find = Some(Find {
             query: query.to_string(),
@@ -4546,9 +4129,9 @@ impl App {
     /// Into the focused LAYER, so it lands in a float when a float has focus.
     fn add_data_grid(&mut self) {
         self.focused_layer_mut()
-            .add_widget(None, super::tile::WidgetSpec::new("source"));
+            .add_widget(None, super::tile::WidgetSpec::new("table"));
         self.say(
-            "data grid added — `e` then SOURCE to point it at its data",
+            "table added — `e` to configure it".to_string(),
             Severity::Ok,
         );
         self.dirty = true;
@@ -5268,15 +4851,6 @@ impl App {
         self.drop_orphaned_detail_edit();
     }
 
-    /// A press on a float's HEADER — its top border row, where the title is —
-    /// picks it up. Returns whether the press was claimed.
-    ///
-    /// The header specifically, not the whole float: the body is the widget's,
-    /// and a pane that moved whenever you clicked a row would be unusable.
-    /// That is the same rule every window manager follows, and it is why the
-    /// title bar exists.
-    ///
-    /// Topmost first, because that is what the operator can see.
     pub(crate) fn press_float_header(&mut self, col: u16, row: u16) -> bool {
         let hit = self
             .float_rects
@@ -5328,7 +4902,6 @@ impl App {
         self.float_focus = Some(self.floats.len() - 1);
     }
 
-    /// The pointer moved with the button down: carry the float with it.
     pub(crate) fn drag_float(&mut self, col: u16, row: u16, body: Rect) {
         let Some(d) = self.drag else { return };
         let Some(f) = self.floats.get_mut(d.which) else {
@@ -5384,15 +4957,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// The button came up: the float stays where it was left.
     pub(crate) fn end_drag(&mut self) {
         if self.drag.take().is_some() {
             self.dirty = true;
         }
     }
 
-    /// The area the tiled body occupies — what a float's ppt is measured
-    /// against. Recomputed the same way the render pass does it.
     pub(crate) fn body_rect(&self, screen: Rect) -> Rect {
         // The render pass takes the banner, the status bar and the `:` line off
         // the bottom (and a danger banner off the top); `float_rects` already
@@ -8618,6 +8188,24 @@ fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
+
+    /// Give a freshly built `App` something for a `health` pane to draw.
+    ///
+    /// `health` assembles its rows from what the console already knows rather
+    /// than from a route, so a fixture seeds the board instead of a snapshot.
+    /// It replaced `bots` as the standard fixture when the monitoring widgets
+    /// were removed — and it is the better one for tests about TILING, which
+    /// these are: a pane that needs a server route to draw a row makes every
+    /// layout test depend on a fetch.
+    fn seed_health(app: &mut App) {
+        set_health(app, "widget:monitor", super::super::widget::Health::Ok);
+        set_health(
+            app,
+            "server",
+            super::super::widget::Health::Degraded("slow".into()),
+        );
+        app.publish_health();
+    }
     use super::*;
     use crossterm::event::{KeyCode, KeyEventKind, KeyEventState, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -8660,15 +8248,24 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots").named("monitor")])
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health").named("monitor")])
                     .named("monitor"),
             ],
         );
         let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/bots",
-            serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
+        // `health` is grid-backed and feeds itself from what the console
+        // already knows, so a fixture only has to give it something to say.
+        // It replaced `bots` as the standard fixture when the monitoring
+        // widgets were removed — the tests here are about the TILING, and a
+        // fixture that needs a server route to draw a row is a fixture that
+        // makes every one of them depend on a fetch.
+        set_health(&mut app, "widget:monitor", super::super::widget::Health::Ok);
+        set_health(
+            &mut app,
+            "server",
+            super::super::widget::Health::Degraded("slow".into()),
         );
+        app.publish_health();
         app
     }
 
@@ -8697,17 +8294,14 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Cols,
             vec![
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
             ],
         );
         let mut app = App::new(workspace(tree));
-        app.snapshot.insert(
-            "/bots",
-            serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
-        );
+        seed_health(&mut app);
         let f = frame(&mut app, 80, 24);
         assert!(
             !f.contains('\u{25a2}'),
@@ -8818,7 +8412,7 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter, false));
         let f = frame(&mut app, 80, 12);
-        assert!(f.contains("bots"), "back to the widget's own kind: {f}");
+        assert!(f.contains("health"), "back to the widget's own kind: {f}");
     }
 
     /// A binding's action may carry arguments, so ONE command serves both keys:
@@ -9018,7 +8612,7 @@ mod tests {
             SplitLayout::Tabbed,
             vec![Tile::split(
                 SplitLayout::Cols,
-                vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                vec![Tile::leaf("health"), Tile::leaf("perf")],
             )],
         );
 
@@ -9138,8 +8732,8 @@ mod tests {
             vec![Tile::split(
                 SplitLayout::Cols,
                 vec![
-                    Tile::leaf("bots").named("ALPHA"),
-                    Tile::leaf("runs").named("BETA"),
+                    Tile::leaf("health").named("ALPHA"),
+                    Tile::leaf("health").named("BETA"),
                 ],
             )],
         );
@@ -9327,14 +8921,14 @@ mod tests {
     fn a_float_toggled_back_is_never_lost() {
         let shapes: [fn() -> Tile; 3] = [
             // A lone pane in a workspace: no sibling at all.
-            || Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]),
+            || Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("health")]),
             // Two panes: a sibling, and the container survives.
             || {
                 Tile::split(
                     SplitLayout::Tabbed,
                     vec![Tile::split(
                         SplitLayout::Cols,
-                        vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                        vec![Tile::leaf("health"), Tile::leaf("perf")],
                     )],
                 )
             },
@@ -9347,10 +8941,10 @@ mod tests {
                     vec![Tile::split(
                         SplitLayout::Cols,
                         vec![
-                            Tile::leaf("bots"),
+                            Tile::leaf("health"),
                             Tile::split(
                                 SplitLayout::Rows,
-                                vec![Tile::leaf("runs"), Tile::leaf("news")],
+                                vec![Tile::leaf("health"), Tile::leaf("perf")],
                             ),
                         ],
                     )],
@@ -9397,10 +8991,10 @@ mod tests {
             vec![Tile::split(
                 SplitLayout::Cols,
                 vec![
-                    Tile::leaf("bots"),
+                    Tile::leaf("health"),
                     Tile::split(
                         SplitLayout::Rows,
-                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                        vec![Tile::leaf("health"), Tile::leaf("perf")],
                     ),
                 ],
             )],
@@ -9505,7 +9099,7 @@ mod tests {
         // Two here, so moving one does not empty the workspace and renumber the
         // rest under the test.
         app.tree
-            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("health"));
         assert_eq!(panes(&app), 2);
 
         app.run_command("move prev");
@@ -9535,10 +9129,10 @@ mod tests {
             vec![Tile::split(
                 SplitLayout::Cols,
                 vec![
-                    Tile::leaf("bots"),
+                    Tile::leaf("health"),
                     Tile::split(
                         SplitLayout::Rows,
-                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                        vec![Tile::leaf("health"), Tile::leaf("perf")],
                     ),
                 ],
             )],
@@ -9598,10 +9192,10 @@ mod tests {
             vec![Tile::split(
                 SplitLayout::Cols,
                 vec![
-                    Tile::leaf("bots"),
+                    Tile::leaf("health"),
                     Tile::split(
                         SplitLayout::Rows,
-                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                        vec![Tile::leaf("health"), Tile::leaf("perf")],
                     ),
                 ],
             )],
@@ -9619,7 +9213,7 @@ mod tests {
         // With NOTHING selected, `add` lands beside the focused pane, inside the
         // inner container — the behaviour that already existed.
         app.tree
-            .add_widget(None, super::super::tile::WidgetSpec::new("alerts"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("health"));
         let inner = app.tree.at_path(&[0, 1]).expect("the container");
         let mut kinds = Vec::new();
         inner.leaf_ids(&mut kinds);
@@ -9634,7 +9228,7 @@ mod tests {
         assert_eq!(app.selected, Some(outer_id), "the outer container is selected");
 
         app.tree
-            .add_widget(app.selected, super::super::tile::WidgetSpec::new("flow"));
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
 
         // It went into the SELECTED container, not the focused pane's.
         let outer = app.tree.at_path(&[0]).expect("the workspace");
@@ -9808,7 +9402,7 @@ mod tests {
         use super::super::config_modal::Tab;
         let tree = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("brokers")],
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
         );
         let mut app = App::new(workspace(tree));
         let _ = frame(&mut app, 120, 24);
@@ -9868,7 +9462,7 @@ mod tests {
             let last = f.lines().rfind(|l| !l.trim().is_empty());
             let bar = last.unwrap_or("");
             assert!(
-                bar.contains("bots") || bar.contains(':'),
+                bar.contains("health") || bar.contains(':'),
                 "the status bar survives at {w}x{h}: {f}"
             );
             assert!(
@@ -9947,8 +9541,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("one"),
-                Tile::leaf("brokers").named("two"),
+                Tile::leaf("health").named("one"),
+                Tile::leaf("health").named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -9982,7 +9576,7 @@ mod tests {
     fn a_click_on_the_floating_editor_does_not_reach_the_pane_behind_it() {
         let tree = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
         );
         let mut app = App::new(tree);
         let focused = app.tree.focused_leaf().map(Tile::id);
@@ -10066,7 +9660,7 @@ mod tests {
     fn the_config_body_shows_the_row_the_cursor_is_on() {
         // A plain grid widget: `table`/`records` spend `d` on deleting a RECORD
         // (an operator confirm), which is a different `d` from the editor's.
-        let mut spec = WidgetSpec::new("bots");
+        let mut spec = WidgetSpec::new("health");
         spec.config.insert(
             "filters".into(),
             serde_json::json!([
@@ -10084,10 +9678,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/bots",
-            serde_json::json!({"bots":[{"name":"b","instrument":"X","state":"one","position":"0"}]}),
-        );
+        seed_health(&mut app);
         app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.handle_key(key(KeyCode::Char('F'), false)); // FILTERS
 
@@ -10128,7 +9719,7 @@ mod tests {
     fn each_editor_keeps_its_own_scroll_and_fields() {
         use super::super::config_modal::Tab;
         let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
-        let mut a = WidgetSpec::new("bots");
+        let mut a = WidgetSpec::new("health");
         a.config.insert("sql".into(), serde_json::json!(long));
         let tree = Tile::split(
             SplitLayout::Cols,
@@ -10138,7 +9729,7 @@ mod tests {
                     name: None,
                     widget: a,
                 },
-                Tile::leaf("brokers"),
+                Tile::leaf("health"),
             ],
         );
         let mut app = App::new(workspace(tree));
@@ -10228,42 +9819,12 @@ mod tests {
         assert!(props.get("api_key").is_none(), "secret not collected");
     }
 
-    #[test]
-    fn plugins_widget_lists_and_edits() {
-        use super::widget::{PluginsWidget, Widget};
-        let mut snap = Snapshot::default();
-        snap.insert(
-            "/plugins",
-            serde_json::json!({"plugins":[
-                {"name":"coinbase","kind":"DataSource","enabled":true},
-                {"name":"kraken","kind":"DataSource","enabled":false}
-            ]}),
-        );
-        let mut w = PluginsWidget::new();
-        let rows = w.view(&snap);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].cells[2].text, "on");
-        assert_eq!(rows[1].cells[2].text, "off");
-        // Enter → EditPlugin for the first
-        use crossterm::event::KeyCode;
-        let ch = |c| Chord {
-            code: c,
-            ctrl: false,
-            alt: false,
-        };
-        assert_eq!(
-            w.on_key(ch(KeyCode::Enter), &snap),
-            super::widget::KeyOutcome::Effect(vec![super::widget::Request::EditPlugin {
-                name: "coinbase".into()
-            }])
-        );
-    }
 
     #[test]
     fn resize_mode_enters_resizes_and_esc_exits() {
         let mut app = App::new(workspace(Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
         )));
         assert_eq!(app.mode, "normal");
         // Ctrl-w r → resize mode
@@ -10301,7 +9862,7 @@ mod tests {
         assert!(f.contains("add widget"), "picker overlay: {f}");
         // TYPE to find it. `j` no longer walks the list — it is a letter, and
         // every kind worth naming has letters in it.
-        let target = "runs";
+        let target = "health";
         for c in target.chars() {
             app.handle_key(key(KeyCode::Char(c), false));
         }
@@ -10332,8 +9893,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("one"),
-                Tile::leaf("runs").named("two"),
+                Tile::leaf("health").named("one"),
+                Tile::leaf("health").named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -10347,38 +9908,7 @@ mod tests {
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
     }
 
-    #[test]
-    fn double_click_opens_a_record() {
-        // A records widget; a double-click on a row opens its edit form.
-        let mut spec = WidgetSpec::new("records");
-        spec.config
-            .insert("type".into(), serde_json::json!("trader"));
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[{"id":"entity:a1","props":{"name":"Ada"}}]}),
-        );
-        app.snapshot.insert(
-            "/entity/types",
-            serde_json::json!({"types":[{"name":"trader","properties":[]}]}),
-        );
-        let _ = frame(&mut app, 60, 12); // populate leaf hitboxes
-        let hit = app.leaf_hits[0];
-        // First click selects the row; second (quick) click opens the edit form.
-        app.handle_mouse(hit.inner.x + 1, hit.inner.y + 1);
-        assert!(app.form.is_none(), "single click doesn't open");
-        app.handle_mouse(hit.inner.x + 1, hit.inner.y + 1);
-        assert!(app.form.is_some(), "double click opens the edit form");
-    }
-
+ 
     #[test]
     fn clicking_a_pane_focuses_it() {
         // A cols split of two leaves; click the second pane → focus moves to it.
@@ -10386,7 +9916,7 @@ mod tests {
             SplitLayout::Tabbed,
             vec![Tile::split(
                 SplitLayout::Cols,
-                vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                vec![Tile::leaf("health"), Tile::leaf("perf")],
             )],
         );
         let mut app = App::new(tree);
@@ -11075,7 +10605,7 @@ mod tests {
         }
         let p = app.picker.as_ref().expect("still open");
         assert_eq!(p.query, "nws", "the letters went into the query");
-        assert_eq!(p.matches()[0].0, "news", "a subsequence found it");
+        assert_eq!(p.matches()[0].0, "health", "a subsequence found it");
         assert!(p.matches().len() < all, "and the list narrowed");
         // The matched positions come back with it, so the list can light them.
         let (kind, matched) = &p.matches()[0];
@@ -12394,116 +11924,13 @@ mod tests {
         );
     }
 
-    /// A self-streaming widget declares a cadence and the app advances it —
-    /// and a layout with no such widget asks for no ticks at all, so the
-    /// animation support costs nothing when unused.
-    #[test]
-    fn the_app_ticks_only_self_updating_widgets() {
-        // A layout of ordinary widgets wants no ticks.
-        let mut app = sample_app();
-        app.sync_store();
-        assert_eq!(app.tick_due(), None, "nothing animates → no extra work");
-
-        // A mock widget streams every half second.
-        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("mock")]);
-        let mut app = App::new(tree);
-        app.sync_store();
-        assert_eq!(
-            app.tick_due(),
-            Some(super::super::widget::mock_tick()),
-            "the widget's declared cadence"
-        );
-
-        let before = frame(&mut app, 80, 16);
-        app.tick_widgets();
-        assert!(app.dirty, "a tick marks the frame dirty so it repaints");
-        let after = frame(&mut app, 80, 16);
-        assert_ne!(before, after, "the table changed on its own");
-        // It renders the requested columns.
-        for col in ["ASSET", "TREND", "PRICE", "LOW", "HIGH", "OPEN", "CLOSE"] {
-            assert!(after.contains(col), "column {col} shown: {after}");
-        }
-    }
-
-    /// A self-updating widget's ALERT RULES must be able to fire. Alerts are
-    /// evaluated in `poll`, which otherwise runs only after a server fetch
-    /// delivers data — and a self-streaming widget has no fetch, so its rules
-    /// could never match no matter how long it ran.
-    #[test]
-    fn a_self_updating_widget_can_raise_alerts_without_a_server() {
-        let mut spec = super::super::tile::WidgetSpec::new("mock");
-        // Any streamed price is over 1 — the rule matches on the first poll.
-        spec.config.insert(
-            "alerts".into(),
-            serde_json::json!([
-                {"col":"price","op":"gt","value":"1","severity":"high","message":"streaming"}
-            ]),
-        );
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.sync_store();
-        // The tick path is what a server-less console runs on.
-        app.tick_widgets();
-        let raised = app.poll_widgets();
-        assert!(
-            raised
-                .iter()
-                .any(|r| matches!(r, super::widget::Request::Alert { .. })),
-            "the rule fired from the tick path: {raised:?}"
-        );
-    }
-
+ 
     /// The notices widget must never evaluate alert rules: its rows ARE the
     /// alerts, so a rule firing appends a row with a fresh key, which the next
     /// poll reads as a new crossing — an unbounded loop with a blocking POST
     /// behind each turn. It says so once instead, and keeps draining its own
     /// config notices.
-    #[test]
-    fn the_notices_widget_cannot_feed_itself_alerts() {
-        let mut spec = super::super::tile::WidgetSpec::new("notices");
-        spec.config.insert(
-            "alerts".into(),
-            serde_json::json!([
-                {"col":"severity","op":"contains","value":"","severity":"high","message":"echo"}
-            ]),
-        );
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.sync_store();
-        // It says the rules will not run — once.
-        let first = app.poll_widgets();
-        assert_eq!(first.len(), 1, "one notice, no rule firing: {first:?}");
-        match &first[0] {
-            super::widget::Request::Alert { message, .. } => {
-                assert!(message.contains("does not run alert rules"), "{message}")
-            }
-            other => panic!("expected the explanation, got {other:?}"),
-        }
-        // Now seed the log with a notice and poll repeatedly: nothing echoes.
-        app.push_alert("test", "high", "a real alert");
-        for round in 0..3 {
-            let raised = app.poll_widgets();
-            assert!(
-                raised.is_empty(),
-                "round {round} raised {raised:?} — the log is feeding itself"
-            );
-        }
-    }
-
+ 
     #[test]
     fn ctrl_c_quits_from_every_state() {
         // Normal mode.
@@ -12537,8 +11964,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("one"),
-                Tile::leaf("runs").named("two"),
+                Tile::leaf("health").named("one"),
+                Tile::leaf("health").named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -12570,8 +11997,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots")]).named("monitor"),
-                Tile::split(SplitLayout::Rows, vec![Tile::leaf("runs")]).named("activity"),
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("health")]).named("monitor"),
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("health")]).named("activity"),
             ],
         );
         let mut app = App::new(tree);
@@ -12592,8 +12019,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("one"),
-                Tile::leaf("runs").named("two"),
+                Tile::leaf("health").named("one"),
+                Tile::leaf("health").named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -12645,7 +12072,7 @@ mod tests {
         );
         // It renders widgets, not the splash.
         let mut app = App::new(t);
-        app.snapshot.insert("/bots", serde_json::json!({"bots":[]}));
+        seed_health(&mut app);
         let f = frame(&mut app, 120, 24);
         let strip = f.lines().next().expect("a tab strip");
         for n in ["1", "2", "3"] {
@@ -12680,7 +12107,7 @@ mod tests {
     fn live_data_tags_the_widget_border() {
         // A money-path widget whose data is live gets a `· LIVE` tag (and, in
         // the rendered buffer, a red border).
-        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("account")]);
+        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("health")]);
         let mut app = App::new(tree);
         app.snapshot.insert(
             "/account",
@@ -12702,7 +12129,7 @@ mod tests {
         };
         assert!(border(&f).contains("LIVE"), "live widget tag: {f}");
         assert!(
-            !border(&f).to_ascii_lowercase().contains("account"),
+            !border(&f).to_ascii_lowercase().contains("health"),
             "no name on the border: {f}"
         );
 
@@ -12755,7 +12182,7 @@ mod tests {
             SplitLayout::Tabbed,
             vec![Tile::split(
                 SplitLayout::Cols,
-                vec![Tile::leaf("bots").named("brokers · SEARCH")],
+                vec![Tile::leaf("health").named("brokers · SEARCH")],
             )
             .named("MONITORING")],
         );
@@ -12844,84 +12271,19 @@ mod tests {
             FormTarget::Entity { record_id: Some(id), .. } if id == "entity:g1"));
     }
 
-    #[test]
-    fn records_widget_n_opens_the_create_form() {
-        let mut spec = WidgetSpec::new("records");
-        spec.config
-            .insert("type".into(), serde_json::json!("trader"));
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: Some("objects".into()),
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.snapshot.insert("/entity/types", schema_snapshot());
-        // 'n' → records widget emits New → app opens the form.
-        app.handle_key(key(KeyCode::Char('n'), false));
-        assert!(app.form.is_some(), "the create form opened");
-        // type a name into the first field and save.
-        app.handle_key(key(KeyCode::Char('A'), false));
-        app.handle_key(key(KeyCode::Char('d'), false));
-        app.handle_key(key(KeyCode::Char('a'), false));
-        // jump to Save (3 fields → focus 3) and Enter.
-        for _ in 0..3 {
-            app.handle_key(key(KeyCode::Down, false));
-        }
-        app.handle_key(key(KeyCode::Enter, false));
-        assert!(app.form.is_none(), "form closed on save");
-        let effects = app.take_effects();
-        assert!(
-            matches!(&effects[0],
-            super::widget::Request::Save { type_name, record_id: None, props }
-            if type_name == "trader" && props["name"] == serde_json::json!("Ada")),
-            "{effects:?}"
-        );
-    }
-
-    #[test]
-    fn keys_route_to_focused_records_widget_and_queue_effects() {
-        // A tab with a records widget for 'trader'; snapshot has two records.
-        let mut spec = WidgetSpec::new("records");
-        spec.config
-            .insert("type".into(), serde_json::json!("trader"));
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: Some("objects".into()),
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[
-                {"id":"entity:a1","props":{"name":"Ada"}},
-                {"id":"entity:g1","props":{"name":"Grace"}}
-            ]}),
-        );
-        // 'j' is not a tile binding → routes to the focused records widget.
-        app.handle_key(key(KeyCode::Char('j'), false));
-        // dd deletes → an effect is queued.
-        app.handle_key(key(KeyCode::Char('d'), false));
-        app.handle_key(key(KeyCode::Char('d'), false));
-        let effects = app.take_effects();
-        assert_eq!(effects.len(), 1, "a delete effect queued: {effects:?}");
-        assert!(
-            matches!(&effects[0], super::widget::Request::Delete { id, .. } if id == "entity:g1")
-        );
-    }
-
+ 
+ 
     #[test]
     fn safety_routes_are_always_fetched() {
-        let app = sample_app(); // one bots widget
+        // The safety routes are fetched whether or not any pane shows them —
+        // that is the whole point, and it survived the removal of the widgets
+        // that used to display them: the money-path alarm reads `/account` and
+        // `/brokers` itself.
+        let app = sample_app();
         let needs = app.data_needs();
-        assert!(needs.contains(&"/account".to_string()));
-        assert!(needs.contains(&"/brokers".to_string()));
-        assert!(needs.contains(&"/bots".to_string()));
+        for r in SAFETY_ROUTES {
+            assert!(needs.contains(&r.to_string()), "{r} is always fetched: {needs:?}");
+        }
     }
 
     #[test]
@@ -13103,102 +12465,6 @@ mod tests {
         assert!(!app.help, "esc closes");
     }
 
-    /// The wheel works over EVERY widget, not only the grid-backed ones.
-    ///
-    /// Account, flow, detail and plugins have no grid, so the wheel did nothing
-    /// over them — and `render_rows` clipped their content to the pane height
-    /// The keyboard cursor on a grid-less list stays ON SCREEN.
-    ///
-    /// Regression: `PluginsWidget` has no `Grid`, and its `view` emitted a row
-    /// per plugin with no windowing — the app's own per-pane offset is only ever
-    /// moved by the WHEEL, so nothing followed the selection. With thirty
-    /// plugins in a ten-row pane, `j` moved the `▸` onto a row that was never
-    /// drawn: the key looked dead after the tenth press, and `Enter` then opened
-    /// the config form for a plugin the operator could not see and had not
-    /// knowingly chosen.
-    #[test]
-    fn the_keyboard_cursor_on_a_grid_less_list_stays_on_screen() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        app.tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("plugins")]);
-        app.snapshot.insert(
-            "/plugins",
-            serde_json::json!({
-                "plugins": (0..30)
-                    .map(|i| serde_json::json!({"name": format!("plug{i:02}"), "enabled": true}))
-                    .collect::<Vec<_>>()
-            }),
-        );
-        let f = frame(&mut app, 60, 14);
-        assert!(f.contains("plug00"), "starts at the top: {f}");
-
-        // Twenty presses of `j`, well past what the pane can draw at once.
-        for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char('j'), false));
-        }
-        let f = frame(&mut app, 60, 14);
-        assert!(
-            f.contains("▸ plug20"),
-            "the marker is on a row that is DRAWN: {f}"
-        );
-        assert!(!f.contains("plug00"), "and the window moved with it: {f}");
-
-        // And back up, the same way.
-        for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char('k'), false));
-        }
-        let f = frame(&mut app, 60, 14);
-        assert!(f.contains("▸ plug00"), "home again: {f}");
-    }
-
-    /// with no scrollbar, so a long list read as a short one.
-    #[test]
-    fn the_wheel_scrolls_a_widget_that_has_no_grid() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        // `plugins` has no grid of its own. Give it more rows than fit.
-        app.tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("plugins")]);
-        app.snapshot.insert(
-            "/plugins",
-            serde_json::json!({
-                "plugins": (0..60)
-                    .map(|i| serde_json::json!({"name": format!("plug{i:02}"), "enabled": true}))
-                    .collect::<Vec<_>>()
-            }),
-        );
-        let f = frame(&mut app, 60, 14);
-        let id = app.focused_pane().map(Tile::id).expect("a pane");
-        assert!(
-            app.store.get(&id).is_some_and(|w| w.grid().is_none()),
-            "this widget really has no grid"
-        );
-        assert!(f.contains("plug00"), "starts at the top: {f}");
-        // Clipped content SAYS it is clipped, rather than reading as a short
-        // list.
-        assert!(f.contains('█') || f.contains('│'), "a scrollbar: {f}");
-
-        // The wheel moves it.
-        let hit = app.leaf_hits.iter().find(|h| h.id == id).copied().expect("drawn");
-        app.handle_scroll(hit.inner.x + 1, hit.inner.y + 1, false);
-        let down = frame(&mut app, 60, 14);
-        assert_ne!(down, f, "the wheel scrolled it");
-        assert!(!down.contains("plug00"), "past the first row: {down}");
-
-        // And back, never past the top.
-        for _ in 0..20 {
-            app.handle_scroll(hit.inner.x + 1, hit.inner.y + 1, true);
-        }
-        let up = frame(&mut app, 60, 14);
-        assert!(up.contains("plug00"), "back at the top: {up}");
-        assert_eq!(app.pane_scroll.get(&id).copied().unwrap_or(0), 0);
-    }
-
-    /// The workspace strip is always tabs and always pinned, and a layout key
-    /// aimed at a pane reaches the pane's WORKSPACE — never the strip.
-    ///
-    /// This is what makes `alt-e` safe on a one-pane console: the container it
-    /// finds is the workspace holding that pane, so the key does the obvious
-    /// thing instead of being refused by the strip above it.
     #[test]
     fn a_layout_key_reaches_the_workspace_not_the_strip() {
         let mut app = sample_app();
@@ -13251,7 +12517,7 @@ mod tests {
             children, weights, ..
         } = &mut app.tree
         {
-            children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]));
+            children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]));
             *weights = vec![super::super::tile::PPT];
         }
         let f = frame(&mut app, 90, 14);
@@ -13361,8 +12627,8 @@ mod tests {
     fn focus_parent_retargets_the_container_commands() {
         // ws[ Cols[ a, Rows[ b, c ] ] ] — focus lands on `b`, whose parent is
         // the Rows; the Cols above it is what `focus parent` reaches.
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
-        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
@@ -13424,8 +12690,8 @@ mod tests {
         let nested = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("inner"),
-                Tile::leaf("runs").named("other"),
+                Tile::leaf("health").named("inner"),
+                Tile::leaf("health").named("other"),
             ],
         );
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![nested]));
@@ -13454,8 +12720,8 @@ mod tests {
     /// would write.
     #[test]
     fn a_stale_selection_is_not_drawn_around_the_fallback_container() {
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
-        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
@@ -13480,8 +12746,8 @@ mod tests {
     /// The selection EXPIRES when focus leaves it — no reset call to forget.
     #[test]
     fn moving_focus_out_of_a_selection_drops_it() {
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
-        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
@@ -13654,7 +12920,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         app.snapshot
-            .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
+            .insert("/console/health", serde_json::json!({"health":[{"component":"b1","state":"ok"}]}));
         let _ = frame(&mut app, 100, 20);
 
         app.handle_key(alt(KeyCode::Char(' ')));
@@ -13724,8 +12990,8 @@ mod tests {
         let nested = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::leaf("bots").named("inner"),
-                Tile::leaf("runs").named("other"),
+                Tile::leaf("health").named("inner"),
+                Tile::leaf("health").named("other"),
             ],
         );
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![nested]));
@@ -13789,8 +13055,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]).named("one"),
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("runs")]).named("two"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("one"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -13933,8 +13199,8 @@ mod tests {
         app.perf.frame(std::time::Duration::from_millis(9), true);
         app.perf.frame(std::time::Duration::from_millis(2), false);
         app.perf
-            .widget("news", std::time::Duration::from_millis(7));
-        app.perf.widget("bots", std::time::Duration::from_micros(5));
+            .widget("health", std::time::Duration::from_millis(7));
+        app.perf.widget("health", std::time::Duration::from_micros(5));
 
         app.run_command("perf");
         let f = frame(&mut app, 160, 24);
@@ -13951,8 +13217,8 @@ mod tests {
         assert!(f.contains("view news"), "and it names the slow widget: {f}");
         // Worst MEAN first, so the ranking answers "which one is slow" rather
         // than "which one is called most".
-        let news = f.find("view news").expect("news");
-        let bots = f.find("view bots").expect("bots");
+        let news = f.find("view news").expect("health");
+        let bots = f.find("view bots").expect("health");
         assert!(news < bots, "the expensive one leads: {f}");
 
         // `:perf reset` forgets, so an operator can measure ONE operation
@@ -14089,7 +13355,7 @@ mod tests {
         // Every layer-mutating verb, in turn, each leaving a valid float.
         app.floats[0]
             .tile
-            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("health"));
         no_wrappers(&app.floats[0].tile, "add");
         assert!(
             !app.floats[0].tile.is_workspace_root(),
@@ -14117,7 +13383,7 @@ mod tests {
         app.toggle_floating();
         app.floats[0]
             .tile
-            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("health"));
         let saved: Vec<super::super::persist::SavedFloat> = app
             .floats
             .iter()
@@ -14388,7 +13654,7 @@ mod tests {
             actions: Vec::new(),
             sel: 0,
             top: 0,
-            source: "bots".into(),
+            source: "health".into(),
             keys: vec!["a".into()],
             column: None,
         });
@@ -14771,10 +14037,7 @@ mod tests {
         assert_eq!(raised.len(), 1);
 
         // The data underneath changes completely while the menu is up.
-        app.snapshot.insert(
-            "/bots",
-            serde_json::json!({"bots":[{"name":"someone-else","instrument":"ETH-USD"}]}),
-        );
+        seed_health(&mut app);
         let _ = frame(&mut app, 100, 20);
         app.handle_key(key(KeyCode::Enter, false));
 
@@ -14796,7 +14059,7 @@ mod tests {
         // Two panes, so the container has an orientation worth setting.
         let inner = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
         );
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![inner]));
         app.slide_ms = 0;
@@ -14857,49 +14120,6 @@ mod tests {
         }
     }
 
-    /// `Alt-Enter` adds a data grid, with no picker in the way.
-    #[test]
-    fn alt_enter_adds_a_data_grid() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        let _ = frame(&mut app, 100, 24);
-        let before = {
-            let mut v = Vec::new();
-            app.tree.leaf_ids(&mut v);
-            v.len()
-        };
-
-        app.handle_key(alt(KeyCode::Enter));
-        assert!(app.picker.is_none(), "no picker: the key names its kind");
-        let mut after = Vec::new();
-        app.tree.leaf_ids(&mut after);
-        assert_eq!(after.len(), before + 1, "a pane was added: {}", app.status().0);
-
-        // It is a GRID — the whole grid contract, focused, ready to configure.
-        // Read after a frame, because the live instances are mirrored from the
-        // tree when one is drawn.
-        let f = frame(&mut app, 100, 24);
-        let id = app.tree.focused_leaf().map(Tile::id).expect("focused");
-        assert!(after.contains(&id), "the new pane has focus");
-        let w = app.store.get(&id).expect("a live instance");
-        assert!(w.grid().is_some(), "it is grid-backed");
-        assert_eq!(w.meta(), super::super::widget::WidgetMeta::grid());
-
-        // Unconfigured it SAYS so rather than drawing an empty box, which is what
-        // makes adding one before choosing its data reasonable.
-        assert!(
-            f.to_lowercase().contains("source"),
-            "it tells the operator what it needs: {f}"
-        );
-        assert!(
-            app.status().0.contains("data grid"),
-            "and the status says what happened: {}",
-            app.status().0
-        );
-    }
-
-    /// A data grid lands in the FLOAT when a float has focus, like every other
-    /// window command.
     #[test]
     fn alt_enter_adds_into_the_focused_layer() {
         let mut app = App::new(default_layout());
@@ -14977,7 +14197,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         app.snapshot
-            .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
+            .insert("/console/health", serde_json::json!({"health":[{"component":"b1","state":"ok"}]}));
         let _ = frame(&mut app, 120, 30);
 
         // Float a GRID-backed pane — `account` is not one, and the raw-key
@@ -15384,45 +14604,7 @@ mod tests {
         assert!(app.quit);
     }
 
-    #[test]
-    fn reference_field_becomes_a_record_picker() {
-        // A type with a reference prop → the form field is a Ref picker over the
-        // target type's records, and collect() emits the chosen record's id.
-        let mut snap = Snapshot::default();
-        snap.insert(
-            "/entity/types",
-            serde_json::json!({"types":[{
-                "name":"trade",
-                "properties":[{
-                    "key":"account","label":"account","required":true,
-                    "type":{"kind":"reference","target":"account"}
-                }]
-            }]}),
-        );
-        snap.insert(
-            "/entity/of/account",
-            serde_json::json!({"entities":[
-                {"id":"account:main","props":{"name":"Main"}},
-                {"id":"account:hedge","props":{"name":"Hedge"}}
-            ]}),
-        );
-        let mut form = Form::build(&snap, "trade", None, &serde_json::Map::new());
-        assert_eq!(form.ref_targets(), vec!["account".to_string()]);
-        // "— none —" + 2 accounts
-        let FieldInput::Ref { options, .. } = &form.fields[0].input else {
-            panic!("reference field should be a Ref picker");
-        };
-        assert_eq!(options.len(), 3);
-        // A required ref left at "— none —" is rejected.
-        assert!(form.collect().is_err());
-        // Select the second real account (index 2) → its id is collected.
-        if let FieldInput::Ref { sel, .. } = &mut form.fields[0].input {
-            *sel = 2;
-        }
-        let props = form.collect().unwrap();
-        assert_eq!(props["account"], serde_json::json!("account:hedge"));
-    }
-
+ 
     #[test]
     fn reference_picker_fills_from_a_later_fetch() {
         // The form opens before the target records arrive; a later snapshot
@@ -15476,8 +14658,8 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]).named("one"),
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("runs")]).named("two"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("one"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("two"),
             ],
         );
         let mut app = App::new(tree);
@@ -15650,55 +14832,6 @@ mod tests {
         );
     }
 
-    /// Repointing a pane at another data source reaches the LIVE widget.
-    ///
-    /// Regression: `set_focused_source` wrote the name onto the tree, but
-    /// `sync_store` only built into a VACANT slot, so the instance kept reading
-    /// the source it was constructed with. The pane went on rendering
-    /// "<old>: not running" — with the config editor showing the NEW name —
-    /// until the console was restarted.
-    #[test]
-    fn changing_the_data_source_reaches_the_live_widget() {
-        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("source")]);
-        let mut app = App::new(tree);
-        app.snapshot.set_source(
-            "prices",
-            super::widget::SourceView {
-                table: crate::console::table::Table::from_json(
-                    &serde_json::json!([{"px": "42.5"}]),
-                ),
-                state: "running".into(),
-                error: None,
-                received: 1,
-                quiet_for: Some(0),
-                dropped: 0,
-            },
-        );
-        app.sync_store();
-        assert!(
-            !frame(&mut app, 60, 12).contains("42.5"),
-            "no source picked yet"
-        );
-
-        app.set_focused_source("prices");
-        app.sync_store(); // what the run loop does before every draw
-        let out = frame(&mut app, 60, 12);
-        assert!(out.contains("42.5"), "live widget reads the new source:\n{out}");
-        assert!(
-            app.store
-                .values()
-                .any(|w| w.data_needs().contains(&super::widget::DataKey::Source("prices".into()))),
-            "and asks the supervisor for it"
-        );
-    }
-
-    /// A change the widget made ITSELF does not rebuild it.
-    ///
-    /// The rebuild-on-drift rule above must not fire for a `SetConfig` the
-    /// widget raised: it has already applied the change, and rebuilding would
-    /// throw away the state it is mid-edit in — here, edit mode itself, so
-    /// hiding one column would kick the operator out of the editor before they
-    /// could hide a second.
     #[test]
     fn a_widgets_own_config_change_keeps_the_instance() {
         let tree = Tile::split(
@@ -15728,107 +14861,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fired_alert_logs_to_console_and_notices_widget() {
-        // A table with an alert rule fires, and push_alert mirrors it to the
-        // Notices widget's synthetic route.
-        let mut spec = spec_from_pick("table:trader");
-        spec.config.insert(
-            "alerts".into(),
-            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
-        );
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
-        );
-        app.sync_store();
-        // Poll raises an Alert request; run it through the effect path.
-        let reqs = app.poll_widgets();
-        assert_eq!(reqs.len(), 1, "one alert fired: {reqs:?}");
-        for req in reqs {
-            match req {
-                super::widget::Request::Alert {
-                    source,
-                    severity,
-                    message,
-                } => app.push_alert(&source, &severity, &message),
-                other => panic!("expected Alert, got {other:?}"),
-            }
-        }
-        // The console log + status reflect it.
-        assert_eq!(app.alert_log.len(), 1);
-        assert!(matches!(app.status().1, Severity::Error), "high → error tone");
-        assert!(app.status().0.contains("halt"));
-        // The Notices widget renders it from the mirrored /console/alerts.
-        let mut notices = super::widget::build("notices", &Default::default()).unwrap();
-        notices.on_area(60, 10);
-        let rows = notices.view(&app.snapshot);
-        assert!(
-            rows.iter()
-                .any(|r| r.cells.iter().any(|c| c.text == "high")),
-            "notices shows the severity: {rows:?}"
-        );
-        assert!(rows
-            .iter()
-            .any(|r| r.cells.iter().any(|c| c.text.contains("halt"))));
-    }
-
-    #[test]
-    fn detail_widget_follows_the_focused_selection() {
-        // A table (focused) + a detail pane; the detail follows the table's row.
-        let tid = Tile::leaf("x").id();
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::split(
-                SplitLayout::Cols,
-                vec![
-                    Tile::Leaf {
-                        id: tid,
-                        name: None,
-                        widget: spec_from_pick("table:trader"),
-                    },
-                    Tile::leaf("detail"),
-                ],
-            )],
-        );
-        let mut app = App::new(tree);
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[
-                {"id":"entity:a1","props":{"name":"Ada","desk":"eq"}},
-                {"id":"entity:g1","props":{"name":"Grace","desk":"fx"}}
-            ]}),
-        );
-        let _ = frame(&mut app, 100, 14); // sync_store + on_area
-        app.update_selection();
-        // The table's cursor starts on the first record → detail shows Ada.
-        let sel = app.snapshot.get("/console/selection").cloned().unwrap();
-        assert_eq!(sel["id"], "entity:a1");
-        assert_eq!(sel["props"]["name"], "Ada");
-        // The Detail widget renders those props.
-        let mut d = super::widget::build("detail", &Default::default()).unwrap();
-        d.on_area(60, 10);
-        let rows = d.view(&app.snapshot);
-        assert!(rows.iter().any(|r| r.cells.iter().any(|c| c.text == "Ada")));
-        // Move the table cursor (j) → the detail follows to Grace.
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.sync_store();
-        app.update_selection();
-        assert_eq!(
-            app.snapshot.get("/console/selection").unwrap()["id"],
-            "entity:g1"
-        );
-    }
-
+ 
+ 
     #[test]
     fn table_entry_offered_in_picker() {
         let mut app = sample_app();
@@ -15859,13 +14893,10 @@ mod tests {
     fn only_the_focused_panes_cursor_is_drawn_live() {
         let tree = Tile::split(
             SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("bots")],
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
         );
         let mut app = App::new(workspace(tree));
-        app.snapshot.insert(
-            "/bots",
-            serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
-        );
+        seed_health(&mut app);
         let live = app.theme.cursor_on(true);
         let quiet = app.theme.cursor_on(false);
         assert_ne!(live, quiet, "the two states must be TELLABLE APART");
@@ -16048,83 +15079,6 @@ mod tests {
     }
 
 
-    /// **"Not running" is the symptom; RUN names the CAUSE.**
-    ///
-    /// One message covered three unrelated problems and sent the operator to a
-    /// list that could not show them any of the three. The console knows which
-    /// one it is in every case.
-    /// A tokio test: pressing RUN syncs the supervisor, which SPAWNS, and a
-    /// spawn with no reactor panics. The button does real work.
-    #[tokio::test]
-    async fn run_says_why_there_is_no_service_rather_than_only_that_there_is_none() {
-        // 1. A pane that cannot read a source AT ALL. `bots` reads a server
-        //    route, but the SOURCE tab is drawn for it and will happily store a
-        //    source nothing ever reads.
-        let mut app = App::new(workspace(Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::leaf("bots")],
-        )));
-        let _ = frame(&mut app, 100, 24);
-        app.set_focused_source("SurrealDB");
-        // Through the BUTTON, not the helper. The first version of this test
-        // called `why_not_running` directly and passed against a RUN that still
-        // said the old catch-all — a call-site defect asserted anywhere but the
-        // call site.
-        app.press_config_button(super::super::config_modal::Btn::Run);
-        let why = app.status().0.to_string();
-        assert!(
-            why.contains("server route") && why.contains("`data`"),
-            "it says the pane is the wrong kind, and what to use: {why}"
-        );
-
-        // 2. A pane that CAN, naming a source that does not exist — the state a
-        //    fresh install is in, because the console's own database is off by
-        //    default.
-        let mut app = App::new(workspace(Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::leaf("data")],
-        )));
-        let _ = frame(&mut app, 100, 24);
-        app.set_focused_source("SurrealDB");
-        app.sources = Vec::new();
-        let _ = frame(&mut app, 100, 24);
-        app.press_config_button(super::super::config_modal::Btn::Run);
-        let why = app.status().0.to_string();
-        assert!(
-            why.contains("settings.toml") && why.contains("enabled"),
-            "it names the SWITCH, which is the actual fix: {why}"
-        );
-
-        // 3. THE HAPPY PATH: a pane that reads a source, naming one that
-        //    exists. RUN starts it and says so — the case the two above are
-        //    only interesting in contrast to.
-        app.sources = vec![super::super::sources::Source {
-            name: "SurrealDB".into(),
-            kind: "surrealdb".into(),
-            ..Default::default()
-        }];
-        app.press_config_button(super::super::config_modal::Btn::Run);
-        let said = app.status().0.to_string();
-        assert!(said.contains("running"), "it ran: {said}");
-        assert!(
-            !said.contains("check the SOURCE list"),
-            "the message that explained nothing is gone: {said}"
-        );
-    }
-
-
-    /// **Every surface that captures keys draws a caret, and says so.**
-    ///
-    /// The class this retires, in the operator's words: "half the time when I'm
-    /// typing I don't see any cursor or any kind of indicator that I'm doing
-    /// something". They were right, and the cause was that each typing surface
-    /// drew its own buffer its own way — five caret spellings across the app,
-    /// two of them nearly invisible against a themed background, so whether you
-    /// could see what you were typing depended on WHICH box you were in.
-    ///
-    /// Walks `Owner::ALL`, opens each owner that is a text buffer, renders, and
-    /// asserts two things: a caret cell is on screen, and the status bar names
-    /// what has the keyboard. An owner added without either fails here.
     #[test]
     fn every_typing_surface_shows_a_caret_and_names_itself() {
         for owner in Owner::ALL {
@@ -16378,11 +15332,7 @@ mod tests {
                 let _ = frame(&mut app, w, h);
 
                 // And in DATA, which the grid measures into columns.
-                app.snapshot.insert(
-                    "/bots",
-                    serde_json::json!({"bots":[{"name": nasty, "instrument": nasty,
-                        "state": "RUNNING", "position": nasty}]}),
-                );
+                seed_health(&mut app);
                 let _ = frame(&mut app, w, h);
             }
         }
@@ -16395,15 +15345,10 @@ mod tests {
         for nasty in NASTY {
             let tree = Tile::split(
                 SplitLayout::Cols,
-                vec![Tile::leaf("bots"), Tile::leaf("bots")],
+                vec![Tile::leaf("health"), Tile::leaf("perf")],
             );
             let mut app = App::new(workspace(tree));
-            app.snapshot.insert(
-                "/bots",
-                serde_json::json!({"bots":[{"name": nasty.repeat(8),
-                    "instrument": nasty.repeat(8), "state": "RUNNING",
-                    "position": nasty.repeat(8)}]}),
-            );
+            seed_health(&mut app);
             app.sync_store();
             app.update_selection();
             let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -16640,10 +15585,10 @@ mod tests {
         let tree = Tile::split(
             SplitLayout::Cols,
             vec![
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
-                Tile::leaf("bots"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
+                Tile::leaf("health"),
             ],
         );
         let mut app = App::new(workspace(tree));

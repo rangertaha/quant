@@ -735,7 +735,7 @@ fn default_bindings() -> Vec<Binding> {
         // command by the hybrid's rule — adding a pane is arranging the console,
         // not acting inside a widget — which also leaves BARE `Enter` free for
         // the row-action menu.
-        b("normal", "alt-enter", "add-grid", "add data grid"),
+        b("normal", "alt-enter", "add-grid", "add table"),
         b("normal", "alt-=", "equalize", "equalize"),
         b("normal", "alt-+", "resize-grow", "grow"),
         b("normal", "alt--", "resize-shrink", "shrink"),

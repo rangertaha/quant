@@ -483,10 +483,9 @@ fn is_console(pid: u32) -> bool {
             // said a moment ago.
             return false;
         };
-        // The console's binaries. `CARGO_BIN_NAME` is not set for a library
-        // build, so the names are listed — and both are, because the mock serves
-        // the same layout file when it is what the operator is running.
-        matches!(name.trim(), "quantui" | "quantui-mock")
+        // The console's binary. `CARGO_BIN_NAME` is not set for a library
+        // build, so the name is written out.
+        name.trim() == "quantui"
     }
     #[cfg(not(target_os = "linux"))]
     {

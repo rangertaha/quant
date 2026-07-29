@@ -7,12 +7,9 @@ is deliberately not a dependency. That single constraint is why the crate has
 219 dependencies instead of 594, and it is worth defending in review: a `use
 quant::…` in this crate is an architectural regression, not a convenience.
 
-Two binaries:
-
-| Binary | What it is |
-|---|---|
-| `quantui` | the operator console (`src/console/`) |
-| `quantui-mock` | a seeded fake server so the console is developable with no engine (`src/mock/`, see [development.md](development.md)) |
+One binary, `quantui` — the operator console (`src/console/`). The crate is also
+a library, so `#[cfg(test)]` usage is visible to `dead_code` and a blanket
+`allow` is never needed; see `src/lib.rs`.
 
 ---
 
@@ -35,15 +32,11 @@ Two binaries:
 - **`tiling.rs`** — the App. Owns the tree, the widget store, all transient UI
   state, and the event loop. It is large; §5 says what that costs.
 - **`render.rs`** — the draw walk. A pure function of the tree plus a `Ctx`.
-- **`widget/`** — the widget trait and the built-ins. `data` is the
-  source-backed grid — point it at a data source and it shows whatever that
-  source returns; it is what the SOURCE tab configures. It shipped as `source`,
-  which is still accepted so saved layouts load, but that name was one letter
-  from `sources` (the supervisor's status board) and shared its word with the
-  config editor's SOURCE tab. A widget declares
-  what data it needs, renders semantic rows, and answers keys; it never draws.
-- **`grid.rs`** — the table engine seven widgets share (cursor, filters,
-  highlights, alerts, column order, windowing).
+- **`widget/`** — the widget trait and the built-ins: `table`, `health`, `perf`
+  and `empty`. A widget declares what data it needs, renders semantic rows, and
+  answers keys; it never draws.
+- **`grid.rs`** — the table engine the grid-backed widgets share (cursor,
+  filters, highlights, alerts, column order, windowing).
 - **`config_modal.rs`** — the per-widget editor (SOURCE / FILTERS / ALERTS /
   ACTIONS / KEYMAP). SOURCE is two stacked sections: the query, and the RESPONSE
   the source sent back — a status line over the payload itself. Pick a source,
@@ -117,7 +110,7 @@ collapsed to one function, and the comment on it says what went wrong before:
 | `render::danger` | the border tint and the declared-mode rule |
 | `config_modal::render_scrolled` | every tab body |
 | `config_modal::Picker` | every list the editor drops down |
-| `WidgetMeta::grid()` | all seven grid-backed widgets |
+| `WidgetMeta::grid()` | every grid-backed widget |
 | `command::ALL` | `:` dispatch, `:commands`, and key bindings |
 | `Widget`'s grid defaults | every grid-backed widget's keys/mouse/config/mode |
 
@@ -126,11 +119,9 @@ what it is (`grid()`, `grid_mut()`, `grid_data()`, `grid_source()`) and the trai
 defaults supply keys, polling, clicks, the wheel, the area, the mode chrome, the
 config and raw-key capture. These were copied per widget, and each omission
 broke that feature silently for that widget alone: the mouse was dead over
-`mock`/`source`/`sources`, their search buffers were eaten by the app's key
-leaders, and `source`/`sources` reported `edit` mode with no config to draw — so
-the widget that tells the operator to "open the config and pick one" could not be
-configured at all. `notices` is the one deliberate opt-out (its rows are the
-alerts, so evaluating rules there is a feedback loop), and it says so.
+several widgets, their search buffers were eaten by the app's key leaders, and
+some reported `edit` mode with no config to draw — so a widget that told the
+operator to "open the config and pick one" could not be configured at all.
 
 **Money-path signals only ever get louder.** A widget's stored config can declare
 `TRAIN`/`TEST`/`PAPER`/`LIVE` via its `mode` key, and that declaration can
@@ -289,13 +280,14 @@ longer land on the status bar or the danger banner riding in it. Held by
 
 ## 6. Testing
 
-293 tests in the console crate, 32 in the mock. Three habits worth keeping:
+Fully tested (`cargo test`). Two habits worth keeping:
 
 - **Layout arithmetic is unit-tested separately from drawing**, because a bad
   `Rect` is a panic that leaves the terminal in raw mode.
 - **Rendering is asserted against a `TestBackend` string**, so a test says what
   the operator would see rather than what a function returned.
-- **The mock's payloads are asserted against what the widgets parse.** The two
-  binaries cannot check each other at compile time, so
-  `payloads_carry_exactly_the_keys_the_widgets_read` does it instead — it has
-  already caught two real contract bugs.
+**Gone with the mock server:** `payloads_carry_exactly_the_keys_the_widgets_read`
+asserted the fake server's payloads against what the widgets parse, since two
+binaries cannot check each other at compile time. It had caught two real
+contract bugs. Nothing now checks that the console's idea of a route's shape
+matches the engine's — that check is worth rebuilding somewhere.

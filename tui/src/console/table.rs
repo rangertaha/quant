@@ -25,7 +25,7 @@
 use serde_json::Value;
 
 use super::grid::{Column, GridCell, GridRow};
-use super::widget::{Align, Tone};
+use super::widget::Align;
 
 pub(crate) mod json;
 
@@ -299,17 +299,6 @@ pub fn row(key: impl Into<String>, cells: &[&str]) -> GridRow {
     GridRow {
         key: key.into(),
         cells: cells.iter().map(|t| GridCell::text(*t)).collect(),
-    }
-}
-
-/// A row whose cells carry tones, in column order.
-pub fn toned_row(key: impl Into<String>, cells: Vec<(String, Tone)>) -> GridRow {
-    GridRow {
-        key: key.into(),
-        cells: cells
-            .into_iter()
-            .map(|(t, tone)| GridCell::text(t).toned(tone))
-            .collect(),
     }
 }
 

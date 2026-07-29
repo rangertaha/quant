@@ -83,7 +83,7 @@ above the tile area and below nothing:
 │ ⚠  REBALANCING — do not touch the book          ▰▰▰▰▰▰▰▱▱▱  68%    │
 └────────────────────────────────────────────────────────────────────┘
    ... the tiling layer, dimmed while locked ...
- N  MONITOR                                    ▥ ◇ bots  14:03
+ N  MONITOR                                   ▥ ◇ table  14:03
 ```
 
 Dimming while locked is the affordance: a console that looks live but ignores
@@ -245,7 +245,7 @@ was asked for.
 - **No input.** A banner is not a prompt — no text field, no buttons. Something
   that asks a question is a modal and belongs with `Form`/`Confirm`.
 - **Not a notification log.** Transient by definition; anything worth keeping
-  goes to the health board or the notices widget, both of which exist.
+  goes to the health board, which exists.
 - **It cannot cover the status bar.** See the one rule.
 - **No money-path authority.** A banner can say a rebalance is running. It
   cannot be what stops one.

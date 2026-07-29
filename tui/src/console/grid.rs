@@ -1108,11 +1108,6 @@ impl Grid {
         &self.actions
     }
 
-    /// Replace this pane's actions — the ACTIONS tab's write path.
-    pub fn set_actions(&mut self, actions: Vec<super::action::Action>) {
-        self.actions = actions;
-    }
-
     /// Hand the grid the file's default actions.
     ///
     /// Pushed every frame by the host rather than read once when the widget is
@@ -1742,27 +1737,6 @@ impl Grid {
         let out = std::mem::take(&mut self.notices);
         self.said.extend(out.iter().map(|n| n.message.clone()));
         out
-    }
-
-    /// How many alert rules this grid holds — for a host that does NOT evaluate
-    /// them and has to say so.
-    pub(crate) fn alert_count(&self) -> usize {
-        self.alerts.len()
-    }
-
-    /// Queue a notice from the host, drained with the grid's own.
-    ///
-    /// Said ONCE: a host that re-raises the same notice on every rebuild would
-    /// spend a notifier round trip per keystroke in the config editor.
-    pub(crate) fn notice(&mut self, severity: &str, message: String) {
-        if self.said.contains(&message) {
-            return;
-        }
-        self.notices.push(FiredAlert {
-            severity: severity.to_string(),
-            message,
-            row: String::new(),
-        });
     }
 
     /// Emit a `ConfigChanged` event carrying the grid's current config.

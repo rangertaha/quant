@@ -37,9 +37,6 @@ path = "src/main.rs"
 # crate's existing dependencies and adds none: the HTTP server it needs is a few
 # hundred lines on `std::net`, where a framework would put the server's tree back
 # into the lockfile. Development only; it serves invented data.
-[[bin]]
-name = "quantui-mock"
-path = "src/mock/main.rs"
 
 # Each data-source driver that costs a real dependency is opt-in, so an operator
 # who wants SQLite does not compile anything else. `http` and `sse` need nothing
