@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::super::input::keys::KeyTable;
 use super::super::input::trie::Chord;
 use super::super::paint::row::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
@@ -609,17 +610,31 @@ pub enum EditSection {
 /// nothing else in the console can enumerate them. The help page used to show
 /// only the keymap, which meant it described how to move BETWEEN panes and said
 /// nothing whatever about how to use one — the half an operator needs first.
-pub fn help_keys() -> &'static [(&'static str, &'static str)] {
+///
+/// A [`KeyTable`], so the class test in `layout::tiling`
+/// (`every_published_key_is_one_its_handler_consumes`) can press every entry
+/// against [`Grid::handle_key`] and require a [`GridEvent`] other than
+/// `Ignored`. It published `i` for "configure this widget" while the handler
+/// had bound `e` — see the `e` arm for why `e` and not `i` — so the one page
+/// that tells an operator how to use a pane named a key that did nothing. The
+/// old test for this page compared its text to the help page's text, which both
+/// halves of a lie satisfy equally well.
+pub fn help_keys() -> KeyTable {
     &[
         ("j k / ↑ ↓", "move the cursor"),
         ("h l / ← →", "move the column cursor"),
-        ("^d ^u", "half a page"),
-        ("g G", "first row / last row"),
+        // BOTH spellings, because the handler answers both. It deliberately
+        // takes `PgUp`/`PgDn` as well as the vim chords — "a table that only
+        // answered to the first would be unusable to anyone who has not learned
+        // vim" — and then this page named only the vim ones, so the operator
+        // the second spelling exists for was the one not told it existed.
+        ("^d ^u / PgUp PgDn", "half a page"),
+        ("g G / Home End", "first row / last row"),
         ("/", "search the rows"),
         ("v", "visual mode — select rows"),
         ("y", "yank the selection"),
         ("Enter", "submit the selection"),
-        ("i", "configure this widget"),
+        ("e", "configure this widget"),
         ("Esc", "clear the mark"),
     ]
 }
@@ -1326,6 +1341,21 @@ impl Grid {
         columns: &[Column],
         rows: &[GridRow],
     ) -> GridEvent {
+        // ALT BELONGS TO THE WINDOW LAYER, WHOLE.
+        //
+        // Every arm below matches on `chord.code` alone, so each of them also
+        // answered the Alt-modified spelling of its key: `Alt-j` is focus-down,
+        // `Alt-v` opens a rows container and `Alt-e` toggles a split, and a
+        // focused grid would have taken all three and moved its own cursor
+        // instead. The mod key is the operator's choice of window leader — a
+        // widget that eats it takes the console's navigation away from them.
+        //
+        // Refused HERE rather than per-arm because per-arm is what let this
+        // happen: a motion added later would have to remember, and the one
+        // added last did not.
+        if chord.alt {
+            return GridEvent::Ignored;
+        }
         // Edit mode: manage columns / filters / highlights / alerts.
         if self.mode == Mode::Edit {
             // A rule-entry prompt is active: build it, commit on Enter.
@@ -1436,6 +1466,16 @@ impl Grid {
             }
             self.clamp(columns, rows);
             return GridEvent::Consumed;
+        }
+        // CTRL IS A CHORD, NOT A LETTER — and only `^d`/`^u` are this widget's.
+        //
+        // The same per-arm matching that gave Alt away gave Ctrl away: `Ctrl-e`
+        // opened the pane's configuration, `Ctrl-v` entered visual mode. Below
+        // edit mode and below the search box on purpose — both of those run the
+        // shared line editor, where `Ctrl-W` and `Ctrl-U` are how a word and a
+        // line are cut, and refusing Ctrl there would break every prompt.
+        if chord.ctrl && !matches!(chord.code, KeyCode::Char('d') | KeyCode::Char('u')) {
+            return GridEvent::Ignored;
         }
         let vis = self.filtered(columns, rows);
         let n = vis.len();

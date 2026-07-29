@@ -9587,6 +9587,270 @@ mod tests {
         }
     }
 
+    /// Labels that are genuinely NOT a keystroke, and why.
+    ///
+    /// The opt-out is a NAMED LIST, not a `continue` in the parser: a class
+    /// test that silently skips what it cannot read is a class test that has
+    /// stopped testing, and this one exists precisely because the tests it
+    /// replaces had stopped testing. Anything unreadable that is not written
+    /// down here fails.
+    const NOT_A_KEYSTROKE: &[(&str, &str)] = &[];
+
+    /// Every key a handler answers to, as chords — the sweep the reverse class
+    /// test presses.
+    ///
+    /// Deliberately everything a terminal can send and not a hand-written list
+    /// of "the interesting ones": the whole point is to find the binding nobody
+    /// remembered to write down, and a list written by the same person who
+    /// forgot it would forget it again.
+    fn every_pressable_chord() -> Vec<Chord> {
+        let mut out = Vec::new();
+        for c in ' '..='~' {
+            out.push(Chord {
+                code: KeyCode::Char(c),
+                ctrl: false,
+                alt: false,
+            });
+            if c.is_ascii_alphabetic() {
+                out.push(Chord {
+                    code: KeyCode::Char(c.to_ascii_lowercase()),
+                    ctrl: true,
+                    alt: false,
+                });
+                // The MODIFIED spellings matter most of all: the mod key is the
+                // window layer's, so a widget that answers `Alt-j` has taken
+                // "focus down" away from the operator. Leaving these out of the
+                // sweep is what let the handler swallow them unnoticed.
+                out.push(Chord {
+                    code: KeyCode::Char(c.to_ascii_lowercase()),
+                    ctrl: false,
+                    alt: true,
+                });
+                out.push(Chord {
+                    code: KeyCode::Char(c.to_ascii_uppercase()),
+                    ctrl: false,
+                    alt: true,
+                });
+            }
+        }
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Insert,
+        ] {
+            out.push(Chord {
+                code,
+                ctrl: false,
+                alt: false,
+            });
+            out.push(Chord {
+                code,
+                ctrl: false,
+                alt: true,
+            });
+            out.push(Chord {
+                code,
+                ctrl: true,
+                alt: false,
+            });
+        }
+        for n in 1..=12 {
+            out.push(Chord {
+                code: KeyCode::F(n),
+                ctrl: false,
+                alt: false,
+            });
+        }
+        out
+    }
+
+    /// Parse a whole published table up front, so an unreadable label fails
+    /// LOUDLY rather than leaving the surface half-pressed.
+    fn chords_of(
+        surface: &str,
+        table: super::super::super::input::keys::KeyTable,
+    ) -> Vec<(&'static str, Vec<Chord>)> {
+        use super::super::super::input::keys::parse_label;
+        table
+            .iter()
+            .filter_map(|(label, what)| match parse_label(label) {
+                Ok(cs) => Some((*label, cs)),
+                Err(why) => {
+                    let opted = NOT_A_KEYSTROKE
+                        .iter()
+                        .find(|(opted, _)| opted == label)
+                        .map(|(_, reason)| *reason)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{surface} publishes `{label}` ({what}) and this test \
+                                 cannot press it: {why}. Either spell it the way the \
+                                 other tables do, or — if it genuinely is not a \
+                                 keystroke — add it to NOT_A_KEYSTROKE with the \
+                                 reason. Do NOT let it be skipped: an unpressed entry \
+                                 is an unchecked promise."
+                            )
+                        });
+                    assert!(
+                        !opted.trim().is_empty(),
+                        "`{label}` opts out of being pressed and says why in no words \
+                         at all — an unexplained opt-out is how this test dies"
+                    );
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// A grid with something in it, and the columns that describe it.
+    #[allow(clippy::type_complexity)]
+    fn grid_fixture() -> (
+        Vec<super::super::super::widget::grid::Column>,
+        Vec<super::super::super::widget::grid::GridRow>,
+    ) {
+        use super::super::super::widget::grid::{Column, GridCell, GridRow};
+        let columns = ["a", "b"]
+            .iter()
+            .map(|k| Column {
+                key: (*k).into(),
+                title: (*k).into(),
+                align: super::super::super::paint::row::Align::Left,
+            })
+            .collect();
+        let rows = ["r1", "r2", "r3"]
+            .iter()
+            .map(|k| GridRow {
+                key: (*k).into(),
+                cells: vec![GridCell::text(*k), GridCell::text("x")],
+            })
+            .collect();
+        (columns, rows)
+    }
+
+    /// **THE class test: a widget may not publish a key it does not handle.**
+    ///
+    /// A key surface has a list an operator READS and a `match` that ANSWERS,
+    /// and written as prose they drift silently — the operator presses the key
+    /// the console told them to press and nothing happens. The grid's help page
+    /// offered `i` to configure a pane; the handler had bound `e` for as long as
+    /// anyone could remember, and had never bound `i` at all.
+    ///
+    /// There WAS a test for that page. It compared the page's text to the help
+    /// screen's text, which a lie satisfies as well as the truth. So this one
+    /// PRESSES the keys: every entry of every published `KeyTable` is parsed
+    /// back into the events it names and fed to that surface's handler, which
+    /// must say it consumed it.
+    ///
+    /// **Adding a key surface means adding it here.** Publish a `KeyTable`,
+    /// render the help from it, give the handler a consumed/not-consumed
+    /// return, and extend this test.
+    #[test]
+    fn every_published_key_is_one_its_handler_consumes() {
+        use super::super::super::widget::grid::{self, Grid, GridEvent};
+
+        // Its keys span the widget's MODES — `y` yanks only in visual, `/`
+        // searches only in normal — so a key counts as handled when one of the
+        // modes an operator can be in answers it. Normal is primed with `j`,
+        // which puts a mark on a row: `Esc` clears the mark, and clearing
+        // nothing is deliberately NOT consumed (it falls through to close an
+        // overlay instead).
+        let (columns, rows) = grid_fixture();
+        for (label, chords) in chords_of("the grid's help_keys()", grid::help_keys()) {
+            for c in chords {
+                // Each key gets a FRESH grid per mode — a key that only works
+                // after another key has run is a key with a hidden prerequisite,
+                // and this test would hide it too.
+                let answered = ['j', 'v'].iter().any(|prime| {
+                    let mut g = Grid::from_config(&std::collections::BTreeMap::new());
+                    g.handle_key(
+                        Chord {
+                            code: KeyCode::Char(*prime),
+                            ctrl: false,
+                            alt: false,
+                        },
+                        &columns,
+                        &rows,
+                    );
+                    g.handle_key(c, &columns, &rows) != GridEvent::Ignored
+                });
+                assert!(
+                    answered,
+                    "the grid's help page publishes `{label}`, and pressing \
+                     {} does nothing in any of its modes — the page names a key \
+                     the handler never bound",
+                    c.display()
+                );
+            }
+        }
+    }
+
+    /// **The class test, run backwards: a handler may not answer a key its
+    /// surface never published.**
+    ///
+    /// The forwards test catches a list that promises too much. This catches a
+    /// list that promises too little, which is the same drift and just as
+    /// silent — the operator never learns the key exists. It was already true:
+    /// the grid answered `PgUp`/`PgDn`/`Home`/`End` while its help page named
+    /// only the vim spellings, so the operator those keys exist for — the one
+    /// who has not learned vim — was the one not told about them. It also
+    /// answered every MODIFIED spelling of its own letters, so a focused grid
+    /// took `Alt-j`, `Alt-e` and `Alt-v` away from the window layer.
+    ///
+    /// Swept in NORMAL and VISUAL, the two modes `help_keys` documents. EDIT
+    /// mode is a separate surface with its own list and is not covered here.
+    #[test]
+    fn every_key_a_handler_consumes_is_one_its_surface_published() {
+        use super::super::super::input::keys::{parse_label, KeyTable};
+        use super::super::super::widget::grid::{self, Grid, GridEvent};
+
+        // Every chord the table names, expanded — the set a consumed key has
+        // to be in.
+        fn published(table: KeyTable) -> Vec<Chord> {
+            table
+                .iter()
+                .filter_map(|(label, _)| parse_label(label).ok())
+                .flatten()
+                .collect()
+        }
+
+        let (columns, rows) = grid_fixture();
+        let grid_published = published(grid::help_keys());
+        for (mode, prime) in [("normal", 'j'), ("visual", 'v')] {
+            for c in every_pressable_chord() {
+                let mut g = Grid::from_config(&std::collections::BTreeMap::new());
+                g.handle_key(
+                    Chord {
+                        code: KeyCode::Char(prime),
+                        ctrl: false,
+                        alt: false,
+                    },
+                    &columns,
+                    &rows,
+                );
+                if g.handle_key(c, &columns, &rows) == GridEvent::Ignored {
+                    continue;
+                }
+                assert!(
+                    grid_published.contains(&c),
+                    "the grid answers {} in {mode} mode and its help page never \
+                     says so — a binding an operator can only find by accident",
+                    c.display()
+                );
+            }
+        }
+    }
+
     /// Nothing assigns the status field directly — every write goes through
     /// `say` or `note`.
     ///
