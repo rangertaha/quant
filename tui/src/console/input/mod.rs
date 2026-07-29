@@ -6,11 +6,16 @@
 //! answers what Tab offers on the `:` line, and `middleware` wraps the seam the
 //! resolved action crosses.
 //!
+//! `keys` runs the other way: what a widget PUBLISHES about the keys it
+//! answers to, as a TABLE a test can press rather than prose a test can only
+//! read. See its docs for the silent drift it exists to make impossible.
+//!
 //! Names, not behaviour: nothing here knows what a pane is or how one is drawn.
 //! `command` holding the only list of valid names is what lets a keybinding
 //! file be checked against it rather than failing silently at the keypress.
 
 pub mod command;
 pub mod complete;
+pub mod keys;
 pub mod middleware;
 pub mod trie;
