@@ -494,6 +494,47 @@ SCHEMA = {
         {"id": "yield", "type": "float", "unit": "%"},
         {"id": "funding", "type": "float"},
     ],
+    # What an operator can DO to this feed, offered on `Enter` over any row.
+    #
+    # The same verbs `gen.toml` lists and `handle()` below answers — declared
+    # here as well because the console reads the MANIFEST, not the TOML: a node
+    # says for itself what can be done to it, and the console needs to know
+    # nothing about this script.
+    #
+    # `params` is what turns an entry into a FORM. `pause` has none and runs on
+    # one keystroke; `rate` asks for a number first, because running it without
+    # one would mean guessing what the operator meant.
+    "actions": [
+        {"id": "pause", "label": "Pause the tape"},
+        {"id": "resume", "label": "Resume"},
+        {
+            "id": "rate",
+            "label": "Ticks per second",
+            "params": [{"id": "rate", "type": "integer", "default": 20}],
+        },
+        {
+            "id": "shock",
+            "label": "Shock every price",
+            # A market-wide move, for testing alerts. Signed: a crash and a
+            # spike are the same control.
+            "params": [{"id": "pct", "type": "float", "default": -8.0}],
+            # DESTRUCTIVE enough to ask first — it moves every instrument at
+            # once, and an operator who meant `-8` and typed `-80` should get
+            # the chance to notice.
+            "confirm": True,
+        },
+        {
+            "id": "only",
+            "label": "Emit one class",
+            "params": [{
+                "id": "class", "type": "enum",
+                "of": ["all", "equity", "fx", "crypto", "perp",
+                       "future", "option", "etf", "bond", "commodity", "index"],
+                "default": "all",
+            }],
+        },
+        {"id": "status", "label": "Report status"},
+    ],
     # A TAPE, read as a blotter: one row per instrument, last value wins. A
     # window would keep every tick of a 5,000/s feed to draw a grid that shows
     # only the newest — memory spent for nothing.
@@ -625,6 +666,47 @@ def note(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def decode(line: str) -> list[str]:
+    """One inbound line, as a command and its arguments.
+
+    TWO forms, on purpose. The console sends the JSON envelope of
+    `console-plugins.md` §3 — an object with an `id`, an `event` and its
+    `data` — because the id is what lets an error coming back be attached to
+    the action that caused it rather than left floating in a log. A human at a
+    pipe sends `rate 200`, because typing an envelope by hand to pause a feed
+    is a reason not to have a control channel at all:
+
+        printf 'pause\n' | python3 services/gen.py
+        {"id":"rate-1","event":"rate","data":{"params":{"rate":200}}}
+
+    Both reduce to the same `[command, *args]`, so `handle` below has one form
+    to answer and neither caller is second class.
+
+    A `config.set` is ANSWERED BY BEING IGNORED here: it is the stored
+    configuration, sent on start, and this feed takes its settings from its
+    argv. Falling through to `handle` would report the console's own startup
+    line as an unrecognised command on every run.
+    """
+    line = line.strip()
+    if not line:
+        return []
+    if not line.startswith("{"):
+        return line.split()
+    try:
+        env = json.loads(line)
+    except json.JSONDecodeError:
+        note(f"not JSON: {line[:70]}")
+        return []
+    event = env.get("event", "")
+    if event in ("config.set", ""):
+        return []
+    # The form's fields, in the order the manifest declared them — which is the
+    # order this script's positional arguments are in, because both come from
+    # the same `[[action]]`.
+    params = (env.get("data") or {}).get("params") or {}
+    return [event] + [str(v) for v in params.values()]
+
+
 def handle(line: str, ctl: Control, rng: random.Random) -> None:
     """One command from stdin.
 
@@ -634,7 +716,7 @@ def handle(line: str, ctl: Control, rng: random.Random) -> None:
     silently drops what it does not understand is worse than one that is not
     there — the operator sees the action fire and nothing happen.
     """
-    parts = line.strip().split()
+    parts = decode(line)
     if not parts:
         return
     cmd, args = parts[0], parts[1:]

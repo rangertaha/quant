@@ -812,102 +812,29 @@ fn render_picker_list(
     field: Rect,
     footer_y: u16,
 ) -> Vec<(u16, u16, u16, usize)> {
-    let mut hits = Vec::new();
-    let rows = picker
-        .rows()
-        .min(footer_y.saturating_sub(field.y + 1) as usize);
+    // Positioned HERE, drawn by the shared list. Anchoring is this caller's
+    // business — under the field that opened it, never past the footer — and
+    // everything after that (the window, the tick, the detail column, the
+    // scrollbar, the hit boxes) is the one implementation in `paint::ui`.
+    //
+    // It used to be a second copy of all of it. `PICKER_ROWS` is still the most
+    // this list may ever take, and the gap to the footer may be smaller.
+    // The gap to the footer, LESS the frame the list draws. `PICKER_ROWS` is
+    // still the most this list may ever take; the room available may be less.
+    let room = footer_y.saturating_sub(field.y + 1).saturating_sub(2) as usize;
+    let rows = picker.rows().min(room);
     if rows == 0 || picker.options.is_empty() {
-        return hits;
+        return Vec::new();
     }
-    let area = Rect::new(field.x, field.y + 1, field.width, rows as u16);
-    f.render_widget(ratatui::widgets::Clear, area);
-    let scroll = picker.options.len() > rows;
-    let text_w = area.width.saturating_sub(if scroll { 3 } else { 2 }) as usize;
-
-    // The window is derived from the SELECTION and the rows actually on offer,
-    // not taken from the stored `top`.
-    //
-    // `Picker::scroll_into_view` scrolls against `PICKER_ROWS`, which is the
-    // most the list may ever take — but this call may have been given fewer,
-    // and is: the editor hosts INLINE over the widget's own pane by default,
-    // where the gap between the source field and the footer is a few rows. With
-    // eight assumed and three drawn, stepping the highlight past the third
-    // option moved something off the bottom of the box: the operator pressed
-    // `↓` and nothing changed, then `Enter` chose a source they had never seen
-    // highlighted.
-    //
-    // Derived rather than corrected-in-place because only the renderer knows
-    // how much room it was given, and a value written back would be a second
-    // copy to keep in step.
-    //
-    // The same `window_start` every other list uses. This was the last
-    // hand-rolled copy of the rule, and it happened to be correct — which is
-    // precisely how a rule ends up with four implementations that all look fine
-    // until one of them drifts.
-    let top =
-        super::super::paint::ui::window_start(picker.top, picker.sel, rows, picker.options.len());
-
-    for (row, idx) in (top..picker.options.len()).take(rows).enumerate() {
-        let name = &picker.options[idx];
-        let on = idx == picker.sel;
-        let base = if on {
-            theme.cursor()
-        } else {
-            Style::default().bg(theme.panel).fg(theme.text)
-        };
-        // COLUMNS: an option is operator text (a source name, a record
-        // label), so a wide one padded by characters overruns the list box.
-        // What this option IS, right-aligned — the driver and what it is
-        // carrying. It gives way to the name when the box is narrow: a truncated
-        // name is a row you cannot identify, and a missing detail is only a row
-        // you know less about.
-        let detail = picker.details.get(idx).map(String::as_str).unwrap_or("");
-        let detail_w = if detail.is_empty() || text_w < 24 {
-            0
-        } else {
-            (super::super::paint::text::cols(detail) + 2).min(text_w / 2)
-        };
-        let name_w = text_w.saturating_sub(detail_w);
-        let shown = super::super::paint::text::truncate(name, name_w);
-        let pad = name_w.saturating_sub(super::super::paint::text::cols(&shown));
-        let mut spans = vec![
-            // A tick on the highlighted row: the list is a CHOICE, and the
-            // highlight alone reads as a cursor rather than a selection.
-            Span::styled(if on { " ▸" } else { "  " }, base),
-            Span::styled(shown, base),
-            Span::styled(" ".repeat(pad), base),
-        ];
-        if detail_w > 0 {
-            spans.push(Span::styled(
-                super::super::paint::text::pad(
-                    &super::super::paint::text::truncate(detail, detail_w),
-                    detail_w,
-                    true,
-                ),
-                // Muted even on the highlighted row: it is context for the
-                // choice, not part of what is being chosen.
-                if on { base } else { base.fg(theme.muted) },
-            ));
-        }
-        if scroll {
-            let thumb = (row * picker.options.len()) / rows;
-            let here = thumb >= top && thumb < top + rows;
-            spans.push(Span::styled(
-                if here { "▐" } else { "│" },
-                base.fg(theme.accent),
-            ));
-        }
-        let y = area.y + row as u16;
-        f.render_widget(
-            Paragraph::new(Line::from(spans)),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        // The row AS DRAWN, so a click lands on the choice the operator can see
-        // — the window here is derived, not the stored `top`, and a hit box
-        // built from the latter would be off by however far the two disagreed.
-        hits.push((area.x, area.x + area.width.saturating_sub(1), y, idx));
-    }
-    hits
+    super::super::paint::ui::dropdown(
+        f,
+        theme,
+        Rect::new(field.x, field.y + 1, field.width, rows as u16 + 2),
+        &picker.options,
+        &picker.details,
+        picker.sel,
+        picker.top,
+    )
 }
 
 /// The tab rail down the left edge. Each label is its own clickable row, which

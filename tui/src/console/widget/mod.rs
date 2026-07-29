@@ -20,5 +20,6 @@ pub mod config;
 pub mod feed;
 pub mod grid;
 pub mod kind;
+pub mod rowmenu;
 pub mod store;
 pub mod table;

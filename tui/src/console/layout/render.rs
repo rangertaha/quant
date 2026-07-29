@@ -157,6 +157,13 @@ pub(crate) struct Ctx<'a> {
     /// eight times a frame, and two of them could draw different instants of the
     /// same feed — a total that did not match the rows above it.
     feed: Option<&'a crate::node::bus::Bus>,
+    /// Which row each pane's cursor is on, and the menu open on one of them.
+    cursor: Option<&'a std::collections::BTreeMap<u64, usize>>,
+    menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
+    /// Whether the focused pane is really where the keyboard is. A cursor drawn
+    /// in a pane an overlay has taken the keys from says the arrows will move
+    /// it, and they will not.
+    menu_live: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -169,7 +176,23 @@ impl<'a> Ctx<'a> {
             selected: None,
             tabs: None,
             feed: None,
+            cursor: None,
+            menu: None,
+            menu_live: false,
         }
+    }
+
+    /// Draw row cursors from `cursor`, and `menu` if one is open.
+    pub(crate) fn rows_of(
+        mut self,
+        cursor: &'a std::collections::BTreeMap<u64, usize>,
+        menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
+        live: bool,
+    ) -> Ctx<'a> {
+        self.cursor = Some(cursor);
+        self.menu = menu;
+        self.menu_live = live;
+        self
     }
 
     /// Draw panes from `bus` this frame.
@@ -524,7 +547,28 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         let bound = feed::bind(bus, &config);
         match bound.topic().and_then(|t| bus.topic(t).map(|top| (t, top))) {
             Some((name, topic)) => {
-                let rows = feed::rows(topic);
+                let mut rows = feed::rows(topic);
+                // THE CURSOR ROW, toned. `render_rows` paints a uniformly-toned
+                // row as one continuous bar, which is what makes a selection
+                // read as a selection rather than as coloured text.
+                //
+                // `+ 1` because row zero is the header: the cursor indexes DATA
+                // rows, and the two must not drift or the marker sits one row
+                // off what Enter acts on.
+                let data_rows = rows.len().saturating_sub(1);
+                let at = cx
+                    .cursor
+                    .and_then(|c| c.get(id))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(data_rows.saturating_sub(1));
+                if data_rows > 0 {
+                    if let Some(row) = rows.get_mut(at + 1) {
+                        for cell in &mut row.cells {
+                            cell.tone = super::super::paint::row::Tone::Focus;
+                        }
+                    }
+                }
                 // One row is the header alone: the shape is known and no point
                 // has landed. That is a real state — a node that declared and
                 // has not ticked — and it reads correctly as an empty table.
@@ -550,7 +594,19 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                     _ => (0, inner),
                 };
                 let _ = head;
+                // Follow the cursor: an Enter on a row below the fold must act
+                // on a row the operator can see.
+                let visible = body_area.height as usize;
+                let top = super::super::paint::ui::window_start(top, at, visible, data_rows);
                 render_rows(f, body_area, &rows, &theme, top, on_focus);
+
+                // THE ROW MENU, hanging off the cursor row at its RIGHT edge,
+                // and the form it may have opened. Drawn last, over the rows,
+                // because that is what a dropped-down list is.
+                if let Some(menu) = cx.menu.filter(|m| m.pane == *id) {
+                    let row_y = body_area.y + (at.saturating_sub(top)) as u16;
+                    render_row_menu(f, &theme, body_area, row_y, menu, cx.menu_live);
+                }
                 return;
             }
             // The pane ASKED for a topic and did not get it. Said, because the
@@ -675,6 +731,186 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
 ///
 /// **It has a production caller again** — `render_leaf`, once a pane is bound to
 /// a bus topic. The producing half it was waiting for is the service manager.
+/// The row-action menu: a dropdown ON the cursor row, and the form it opened.
+///
+/// **Anchored at the row's RIGHT edge**, where the cursor is and where there is
+/// least data to cover. It hangs BELOW the row when there is room and above it
+/// when there is not, so a menu opened on the last visible row is not drawn off
+/// the bottom of the pane.
+///
+/// The list itself is `ui::dropdown` — the one positioned list in the console,
+/// shared with the config editor's source picker. This function is only the
+/// anchoring, because only the caller knows what it is anchored to.
+fn render_row_menu(
+    f: &mut Frame,
+    theme: &Theme,
+    body: Rect,
+    row_y: u16,
+    menu: &super::super::widget::rowmenu::RowMenu,
+    live: bool,
+) {
+    let labels = menu.labels();
+    let details = menu.details();
+    // Wide enough for the longest label and its source, and never more than
+    // half the pane: a menu that covered the rows it was opened from would hide
+    // the row the operator is acting on.
+    let widest = labels
+        .iter()
+        .zip(details.iter())
+        .map(|(l, d)| super::super::paint::text::cols(l) + super::super::paint::text::cols(d) + 6)
+        .max()
+        .unwrap_or(12) as u16;
+    // Through the shared clamp: `Ord::clamp` panics when the bounds cross, and
+    // a pane narrower than the floor makes them cross.
+    let w = crate::clamped(widest, 12, body.width.saturating_sub(2).max(12)).min(body.width);
+    let x = body.x + body.width.saturating_sub(w);
+
+    // BELOW the row, or ABOVE it when there is not room below — a menu opened
+    // on the last visible row must not be drawn off the bottom of the pane.
+    // `want` counts the frame's two rows, because that is what has to fit.
+    let want = labels.len() as u16 + 2;
+    let below = (body.y + body.height).saturating_sub(row_y + 1);
+    let (y, h) = if below >= want.min(5) {
+        (row_y + 1, want.min(below))
+    } else {
+        let above = row_y.saturating_sub(body.y);
+        let h = want.min(above);
+        (row_y.saturating_sub(h), h)
+    };
+    if h >= 3 {
+        super::super::paint::ui::dropdown(
+            f,
+            theme,
+            Rect::new(x, y, w, h),
+            &labels,
+            &details,
+            menu.sel,
+            menu.top,
+        );
+    }
+
+    // THE FORM, centred in the pane. Centred rather than hung off the row: it
+    // is a modal question with several fields, and a form pinned to a row near
+    // the pane edge would have nowhere to put them.
+    if let Some(form) = &menu.form {
+        render_action_form(f, theme, body, menu, form, live);
+    }
+}
+
+/// The parameter form for a chosen action: its fields, and the keys that act.
+fn render_action_form(
+    f: &mut Frame,
+    theme: &Theme,
+    body: Rect,
+    menu: &super::super::widget::rowmenu::RowMenu,
+    form: &super::super::widget::rowmenu::Form,
+    live: bool,
+) {
+    use super::super::widget::rowmenu::Input;
+    let title = menu
+        .offers
+        .get(form.offer)
+        .map(|o| o.label.as_str())
+        .unwrap_or("action");
+    // A row per field, then a blank, the button and the key hints, inside a
+    // frame that costs two more. Counted rather than guessed: one short and the
+    // footer that names `esc` — the only way out — is the row that falls off.
+    let h = (form.fields.len() as u16 + 4).min(body.height);
+    let w = 44.min(body.width);
+    let area = super::super::paint::ui::centered(body, w, h);
+    let inner = super::super::paint::ui::modal_frame(f, theme, area, title);
+    if inner.height == 0 {
+        return;
+    }
+
+    // **A RECESSED WELL per field.** The value used to be text on the modal's
+    // own panel colour, so nothing but a caret said it was a field — the same
+    // complaint the config editor's query box drew, and the same fix: paint the
+    // well in the PAGE ground, which is darker than the surface around it and
+    // is how every terminal form marks something you type into.
+    //
+    // Drawn per field into its own rect rather than as a list of `Line`s,
+    // because a background is a property of a RECT and a `Line` cannot say
+    // "these columns are inset".
+    const LABEL_W: u16 = 13;
+    for (i, field) in form.fields.iter().enumerate() {
+        let y = inner.y + i as u16;
+        if y >= inner.y + inner.height {
+            break;
+        }
+        let on = live && form.focus.focused() == i;
+        // The FOCUSED field is marked at the left edge as well as by its caret:
+        // a caret alone is one cell, and on a form of four fields the eye has to
+        // hunt for it.
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(if on { " \u{25b8} " } else { "   " }, theme.focus()),
+                Span::styled(
+                    super::super::paint::text::pad(
+                        field.label(),
+                        LABEL_W.saturating_sub(3) as usize,
+                        false,
+                    ),
+                    if on { theme.focus() } else { theme.title() },
+                ),
+            ])),
+            Rect::new(inner.x, y, LABEL_W.min(inner.width), 1),
+        );
+
+        let hint = match &field.input {
+            Input::Toggle(_) => " space ",
+            Input::Choice(_) => " \u{2190} \u{2192} ",
+            Input::Text(_) => "",
+        };
+        let hint_w = super::super::paint::text::cols(hint) as u16;
+        let well_x = inner.x + LABEL_W;
+        let well_w = inner
+            .width
+            .saturating_sub(LABEL_W)
+            .saturating_sub(hint_w + 1);
+        if well_w == 0 {
+            continue;
+        }
+        let well = Rect::new(well_x, y, well_w, 1);
+        // The inset ground, and an accent underline-by-colour when it is live.
+        super::super::paint::ui::clear_to(f, well, Style::default().bg(theme.bg));
+        let value = if on {
+            format!(" {}\u{258c}", field.shown())
+        } else {
+            format!(" {}", field.shown())
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                super::super::paint::text::truncate(&value, well_w as usize),
+                if on {
+                    Style::default().fg(theme.accent).bg(theme.bg)
+                } else {
+                    Style::default().fg(theme.text).bg(theme.bg)
+                },
+            ))),
+            well,
+        );
+        if hint_w > 0 {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(hint.to_string(), theme.muted()))),
+                Rect::new(well_x + well_w, y, hint_w.min(inner.width), 1),
+            );
+        }
+    }
+
+    // No submit BUTTON: `Enter` is it. The footer names every key that acts,
+    // which is the whole affordance a terminal form needs — a button row was
+    // one more thing to Tab past to do the only thing the form is for.
+    let foot = inner.y + inner.height.saturating_sub(1);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " tab move \u{b7} enter submit \u{b7} esc cancel",
+            theme.muted(),
+        ))),
+        Rect::new(inner.x, foot, inner.width, 1),
+    );
+}
+
 fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize, live: bool) {
     if rows.is_empty() {
         f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);

@@ -113,7 +113,12 @@ pub(crate) fn spawn_for(
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::piped())
         .spawn()?;
-    send_config(&mut child, config);
+    // Config FIRST, down the pipe the caller may then keep. A node reads its
+    // configuration before it does anything else, so this cannot wait until
+    // someone happens to want the handle.
+    if let Some(w) = child.stdin.as_mut() {
+        write_config(w, config);
+    }
     Ok(child)
 }
 
@@ -169,16 +174,30 @@ pub(crate) fn send_config(
     child: &mut std::process::Child,
     config: &std::collections::BTreeMap<String, serde_json::Value>,
 ) {
-    use std::io::Write;
+    // TAKEN and dropped, which CLOSES stdin. That is what THIS caller wants: a
+    // validation run has nothing further to say, and a node waiting on a pipe
+    // that will never carry another line should see EOF rather than block.
+    //
+    // The manager wants the opposite — it keeps the handle, because an action
+    // chosen on a row is delivered down it — so the WRITING half is shared and
+    // the OWNING half is each caller's own.
     if let Some(mut w) = child.stdin.take() {
-        let line = serde_json::json!({
-            "id": CONFIG_ID,
-            "event": "config.set",
-            "data": config,
-        });
-        let _ = writeln!(w, "{line}");
-        let _ = w.flush();
+        write_config(&mut w, config);
     }
+}
+
+/// Write the config line to a stdin the caller owns.
+pub(crate) fn write_config(
+    w: &mut impl std::io::Write,
+    config: &std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    let line = serde_json::json!({
+        "id": CONFIG_ID,
+        "event": "config.set",
+        "data": config,
+    });
+    let _ = writeln!(w, "{line}");
+    let _ = w.flush();
 }
 
 /// Read up to `limit` lines from `source`.

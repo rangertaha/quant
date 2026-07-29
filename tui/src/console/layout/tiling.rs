@@ -440,8 +440,12 @@ pub struct App {
     /// state in their own field: `App::help`, `App::find`, `App::cmdline`,
     /// `App::picker`, one each, and `App::configs`, which holds TWO — the pane
     /// config editor and the source dropdown nested inside it, whose "am I
-    /// open" answers are one field apart rather than one variant apart. Each
-    /// of those is an owner whose "is it open" question is answered by a
+    /// open" answers are one field apart rather than one variant apart.
+    /// `App::row_menu` holds two the same way: the row-action menu and the
+    /// parameter form nested inside it. That one nests rather than sits beside,
+    /// which is deliberate — the form belongs to the menu that opened it, so
+    /// there is exactly one answer to "which row is being acted on". Each of
+    /// these is an owner whose "is it open" question is answered by a
     /// different field, which is exactly the drift [`Owner::ALL`] and
     /// `input_owner` exist to contain until they land here.
     ///
@@ -480,6 +484,26 @@ pub struct App {
     /// current value of every series, which a queue it never subscribed to
     /// cannot give it.
     pub bus: std::sync::Arc<std::sync::Mutex<super::super::super::node::Bus>>,
+    /// Which ROW each pane's cursor is on — an index into the rows the pane
+    /// draws, the header excluded.
+    ///
+    /// Per pane, like `pane_scroll` beside it, because two table panes on one
+    /// feed are two independent readings of it and a single cursor would move
+    /// in both.
+    pane_cursor: std::collections::BTreeMap<u64, usize>,
+    /// The row-action menu, if one is open.
+    ///
+    /// At most one. It is a modal on the row it was opened on, and a second
+    /// would be a menu the operator cannot see driving a pane they are not
+    /// looking at — the defect the config editor's single-slot state had.
+    row_menu: Option<super::super::widget::rowmenu::RowMenu>,
+    /// Where a chosen action is delivered — the running nodes' stdin.
+    ///
+    /// A handle, not the manager: the console owns the manager only inside
+    /// `run`, and an action is chosen from wherever the menu is. Empty by
+    /// default, so a console with no manager (every test) reports "not running"
+    /// rather than pretending to deliver.
+    node_inboxes: super::super::super::node::manager::Inboxes,
     tab_hits: Vec<(u16, u16, u16, u64)>,
     leaf_hits: Vec<super::render::LeafHit>,
     /// Where each config editor's controls landed this frame, by pane id.
@@ -531,6 +555,12 @@ enum Owner {
     Palette,
     CommandLine,
     Picker,
+    /// A row-action menu, dropped on a table pane's cursor row.
+    RowMenu,
+    /// Its parameter form, ABOVE the menu: a list behind a form must not take
+    /// the arrows, or the operator moves a selection under a form they thought
+    /// they were typing into.
+    RowForm,
     /// The pane config editor.
     Form,
     /// Its source dropdown, which owns the keyboard ABOVE the form: a list that
@@ -758,12 +788,18 @@ impl Owner {
     /// below it, and the config editor's dropdown ranked under three overlays it
     /// was painted over. Nothing reached two of those at once, so they were
     /// latent — which is what the two shipped freezes are the reachable end of.
-    const ALL: [Owner; 7] = [
+    const ALL: [Owner; 9] = [
         Owner::Help,
         Owner::Rename,
         Owner::Palette,
         Owner::CommandLine,
         Owner::Picker,
+        // The row-action FORM above its own MENU, for the reason `Dropdown`
+        // sits above `Form` below: a list behind a form must not take the
+        // arrows. Both are above the pane, which is what makes `Esc` step out
+        // one level at a time — form, then menu, then back to the row cursor.
+        Owner::RowForm,
+        Owner::RowMenu,
         // ABOVE the form: while a list is dropped down it takes the arrows.
         // `Owner::ALL` is the precedence order `input_owner` walks, so putting
         // `Form` first here would silently make the form answer for its own
@@ -787,6 +823,11 @@ impl Owner {
             // arrows move a rail and a list. A surface that says "typing" while
             // the letters are shortcuts teaches the operator the wrong thing.
             Owner::Form | Owner::Dropdown => None,
+            // The MENU is navigated; its FORM is typed into, and says so — a
+            // form that captures every letter while the bar shows the window
+            // mode is the surface class this table exists to make impossible.
+            Owner::RowMenu => None,
+            Owner::RowForm => Some("ACTION"),
             // Nobody is typing; the bar shows the editing mode instead.
             Owner::None => None,
         }
@@ -803,6 +844,8 @@ impl Owner {
             // over the editor. In place, not a centred float: you configure the
             // thing you are looking at.
             Owner::Form | Owner::Dropdown => Layer::InPlace,
+            // Both hang off the row they were opened on, inside the pane.
+            Owner::RowMenu | Owner::RowForm => Layer::InPlace,
             Owner::Rename | Owner::None => Layer::InPlace,
         }
     }
@@ -910,6 +953,9 @@ impl App {
                 ))
             },
             bus: std::sync::Arc::new(std::sync::Mutex::new(super::super::super::node::Bus::new())),
+            pane_cursor: std::collections::BTreeMap::new(),
+            row_menu: None,
+            node_inboxes: super::super::super::node::manager::Inboxes::new(),
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
             config_hits: Vec::new(),
@@ -1443,6 +1489,11 @@ impl App {
             // an editor in some pane the operator was not even looking at owned
             // every bare key — and with several config panes placed, whichever
             // one held the slot answered for all of them.
+            // A row menu belongs to the pane it was opened on: if the focus has
+            // moved elsewhere it owns nothing, so a menu can never drive a pane
+            // the operator is not looking at.
+            Owner::RowForm => self.row_menu_here().is_some_and(|m| m.form.is_some()) && !pending,
+            Owner::RowMenu => self.row_menu_here().is_some() && !pending,
             Owner::Dropdown => self.focused_config().is_some_and(|c| c.picker.open) && !pending,
             Owner::Form => self.focused_config().is_some() && !pending,
             Owner::None => false,
@@ -1548,6 +1599,50 @@ impl App {
         // placed editor would be a window-manager shortcut instead.
         self.reconcile_configs();
         match self.input_owner() {
+            // THE FOCUSED TABLE PANE. Bare keys only, and only when the pane
+            // actually draws a feed — `j` over a `health` pane is still the
+            // window layer's.
+            //
+            // Below every overlay in `Owner::ALL` on purpose: a pane is where
+            // the keyboard RESTS, so anything that opened over it answers
+            // first. `Owner::None` covers it because a pane owns no overlay.
+            Owner::None if self.table_key(&k) => {
+                self.dirty = true;
+                return;
+            }
+
+            // THE ROW MENU and its FORM. Both resolve through `row_menu_here`,
+            // so a menu whose pane lost the focus owns nothing.
+            //
+            // One arm for the two owners because `RowMenu::handle` already
+            // routes to the form when one is open — splitting it here would be
+            // a second copy of that precedence, in a file that has shipped bugs
+            // from exactly that.
+            Owner::RowMenu | Owner::RowForm => {
+                use super::super::widget::rowmenu::Outcome;
+                let Some(menu) = self.row_menu.as_mut() else {
+                    return;
+                };
+                match menu.handle(&k) {
+                    Outcome::Ignored => {}
+                    Outcome::Consumed => {
+                        self.dirty = true;
+                        return;
+                    }
+                    Outcome::Closed => {
+                        self.row_menu = None;
+                        self.dirty = true;
+                        return;
+                    }
+                    Outcome::Run(sub) => {
+                        self.row_menu = None;
+                        self.run_row_action(sub);
+                        self.dirty = true;
+                        return;
+                    }
+                }
+            }
+
             // THE DROPDOWN, above the form: while a list is down the arrows
             // move the LIST. Checked first because `input_owner` ranks it
             // above `Form`, and the two must agree.
@@ -2253,6 +2348,26 @@ impl App {
         }
     }
 
+    /// The row menu, but only if it belongs to the FOCUSED pane.
+    ///
+    /// The read side of the same per-pane rule the config editors follow: input
+    /// ownership resolves through here rather than through a slot that answers
+    /// for whichever pane last opened one.
+    fn row_menu_here(&self) -> Option<&super::super::widget::rowmenu::RowMenu> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.row_menu.as_ref().filter(|m| m.pane == id)
+    }
+
+    /// Which row a pane's cursor is on, clamped to what it currently draws.
+    ///
+    /// CLAMPED where it is READ. A feed that shrinks under a stored index is
+    /// how the marker ends up on one row while the menu acts on another — the
+    /// same rule, and the same reason, as the config editor's row cursor.
+    pub(crate) fn cursor_of(&self, pane: u64, rows: usize) -> usize {
+        let at = self.pane_cursor.get(&pane).copied().unwrap_or(0);
+        at.min(rows.saturating_sub(1))
+    }
+
     /// The editor in the FOCUSED pane, if the focused pane is one.
     ///
     /// The read side of the per-pane rule: input ownership, the cursor, the
@@ -2622,6 +2737,189 @@ impl App {
             ),
         }
         self.dirty = true;
+    }
+
+    /// What the focused pane is drawing, if it is a table bound to a feed.
+    ///
+    /// Returns the topic name and its rows, so the cursor, the menu and the
+    /// renderer all agree about what row `n` IS. Derived rather than cached
+    /// because the feed moves under it: a cached row list is a cursor pointing
+    /// at a row that has gone.
+    fn focused_feed(&self) -> Option<(String, Vec<super::super::paint::row::Row>)> {
+        use super::super::widget::feed;
+        let pane = self.focused_pane().map(Tile::id)?;
+        let (kind, config) = self.pane_config(pane);
+        if !super::super::widget::kind::takes_a_feed(&kind) {
+            return None;
+        }
+        let bus = self.bus.lock().ok()?;
+        let name = feed::bind(&bus, &config).topic()?.to_string();
+        let topic = bus.topic(&name)?;
+        Some((name, feed::rows(topic)))
+    }
+
+    /// One bare key at a focused table pane. `true` if it took it.
+    ///
+    /// **Bare keys only.** Every window chord carries the operator's mod key, so
+    /// a pane may claim the unmodified letters and the operator can still always
+    /// leave — the modifier IS the reservation. The config editor learnt the
+    /// same rule the hard way, by swallowing `Alt-d`.
+    fn table_key(&mut self, k: &KeyEvent) -> bool {
+        use crossterm::event::KeyCode as K;
+        use crossterm::event::KeyModifiers as M;
+        if k.modifiers.intersects(M::ALT | M::CONTROL | M::SUPER) {
+            return false;
+        }
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return false;
+        };
+        // The HEADER is row zero of what is drawn and is not selectable, so the
+        // cursor indexes the data rows and the renderer adds one.
+        let Some((_, rows)) = self.focused_feed() else {
+            return false;
+        };
+        let n = rows.len().saturating_sub(1);
+        if n == 0 {
+            return false;
+        }
+        let at = self.cursor_of(pane, n);
+        match k.code {
+            K::Down | K::Char('j') => {
+                self.pane_cursor.insert(pane, (at + 1).min(n - 1));
+                true
+            }
+            K::Up | K::Char('k') => {
+                self.pane_cursor.insert(pane, at.saturating_sub(1));
+                true
+            }
+            K::Home | K::Char('g') => {
+                self.pane_cursor.insert(pane, 0);
+                true
+            }
+            K::End | K::Char('G') => {
+                self.pane_cursor.insert(pane, n - 1);
+                true
+            }
+            K::Enter => {
+                self.open_row_menu(pane, at, &rows);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop the action menu on the row the cursor is on.
+    fn open_row_menu(&mut self, pane: u64, at: usize, rows: &[super::super::paint::row::Row]) {
+        use super::super::widget::rowmenu;
+        // `at` indexes DATA rows; `rows[0]` is the header.
+        let Some(row) = rows.get(at + 1) else {
+            return;
+        };
+        let (_, config) = self.pane_config(pane);
+        // What the NODE declares, off the manifest the bus is holding — the
+        // actions specific to the feed the operator is looking at.
+        let (node, declared) = {
+            let bus = self.bus.lock().ok();
+            match bus.as_deref() {
+                Some(b) => match super::super::widget::feed::bind(b, &config).topic() {
+                    Some(t) => {
+                        let node = t.split_once('.').map(|(n, _)| n.to_string());
+                        let acts = b
+                            .topic(t)
+                            .map(|top| top.schema.actions.clone())
+                            .unwrap_or_default();
+                        (node, acts)
+                    }
+                    None => (None, Vec::new()),
+                },
+                None => (None, Vec::new()),
+            }
+        };
+        let own = self
+            .pane_actions(pane)
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect::<Vec<_>>();
+        let offers = rowmenu::offers(node.as_deref(), &declared, &own);
+        if offers.is_empty() {
+            // Said rather than silent: an Enter that opens nothing reads as a
+            // broken key, not as a row with nothing to do to it.
+            self.say("no actions for this row", Severity::Warn);
+            return;
+        }
+        self.row_menu = Some(rowmenu::RowMenu::open(pane, row.key.clone(), 0, offers));
+    }
+
+    /// Perform a chosen row action.
+    ///
+    /// **Through the middleware stack**, which is the console's one event seam:
+    /// the same `Stack` a pane's own actions publish through, already carrying
+    /// the JSONL `FileSink`. Adding a second way to emit an action event is how
+    /// two of them come to disagree about what was emitted.
+    ///
+    /// The event carries the ROW it was chosen on and the params the form
+    /// collected, so a consumer has everything without asking back.
+    ///
+    /// And DELIVERED down the node's own stdin when a node declared it —
+    /// `task-manager.md` build step 8. Whether it arrived is reported either
+    /// way: an action that silently did not land is exactly what a menu of verbs
+    /// must never allow.
+    fn run_row_action(&mut self, sub: super::super::widget::rowmenu::Submission) {
+        let mut data = serde_json::Map::new();
+        data.insert("row".into(), serde_json::Value::String(sub.row_key.clone()));
+        if let Some(n) = &sub.node {
+            data.insert("node".into(), serde_json::Value::String(n.clone()));
+        }
+        if !sub.params.is_empty() {
+            data.insert(
+                "params".into(),
+                serde_json::Value::Object(sub.params.clone()),
+            );
+        }
+        self.middleware
+            .event(serde_json::json!({ "event": sub.event, "data": data.clone() }));
+
+        // DELIVERED to the node that offered it, as one JSONL line carrying an
+        // `id`. The id is what lets an error coming back be attached to this
+        // action rather than floating in a log — `wire::Inbound`'s rule, and the
+        // reason every inbound line has one.
+        //
+        // Only for an offer a NODE declared. An `actions.toml` entry belongs to
+        // no process; publishing it is the whole of what it means.
+        let delivery = sub.node.as_ref().map(|n| {
+            let line = serde_json::json!({
+                "id": format!("{}-{}", sub.action, sub.row_key),
+                "event": sub.event,
+                "data": data,
+            });
+            (n.clone(), self.node_inboxes.send(n, &line))
+        });
+
+        let shown = if sub.params.is_empty() {
+            sub.action.clone()
+        } else {
+            let mut kv: Vec<String> = sub
+                .params
+                .iter()
+                .map(|(k, v)| {
+                    let v = v
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string());
+                    format!("{k}={v}")
+                })
+                .collect();
+            kv.sort();
+            format!("{} {}", sub.action, kv.join(" "))
+        };
+        match delivery {
+            // A refusal is LOUD. An action that silently did not arrive is the
+            // failure this menu exists to avoid: the operator saw a verb, chose
+            // it, and has no way to tell that nothing happened.
+            Some((n, Err(why))) => self.say(format!("{shown}: {n} {why}"), Severity::Error),
+            Some((n, Ok(()))) => self.say(format!("{shown} -> {n}"), Severity::Ok),
+            None => self.say(format!("{shown} emitted"), Severity::Ok),
+        }
     }
 
     /// Move the config editor's cursor, or scroll a tab that has no rows.
@@ -4788,6 +5086,14 @@ impl App {
             .container_at(self.selected)
             .map(Tile::id)
             .filter(|id| Some(*id) == self.selected);
+        // Read BEFORE the walk borrows `self` mutably. A cursor is drawn LIVE
+        // only when a pane really has the keyboard: a marker saying the arrows
+        // will move it, in a pane an overlay has taken the keys from, is a lie
+        // the operator acts on.
+        let rows_live = matches!(
+            self.input_owner(),
+            Owner::None | Owner::RowMenu | Owner::RowForm
+        );
         // ONE lock for the whole walk. Cloned first so the guard does not borrow
         // `self` — every other field the walk needs is borrowed mutably below.
         let bus = std::sync::Arc::clone(&self.bus);
@@ -4800,6 +5106,10 @@ impl App {
         if let Some(f) = feed.as_deref() {
             cx = cx.feeding(f);
         }
+        // The cursor is drawn LIVE only when a pane really has the keyboard: a
+        // marker that says the arrows will move it, in a pane an overlay has
+        // taken the keys from, is a lie the operator acts on.
+        cx = cx.rows_of(&self.pane_cursor, self.row_menu.as_ref(), rows_live);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -5809,6 +6119,9 @@ pub async fn run(url: Option<&str>, profile: Option<&str>, dev: bool) -> Result<
     // Nothing here waits on a node: `start_enabled` spawns a thread each and
     // returns.
     let mut manager = super::super::super::node::Manager::new(std::sync::Arc::clone(&app.bus));
+    // Where a chosen row action is delivered. Taken before anything starts, so
+    // the first node's actions are deliverable from its first frame.
+    app.node_inboxes = manager.inboxes();
     for line in manager.start_enabled() {
         app.startup_health.push((
             "node".into(),
@@ -7005,16 +7318,27 @@ mod tests {
             app.pending.reset();
             assert!(!app.fullscreen, "{owner:?}: the probe starts un-zoomed");
             app.handle_key(alt(KeyCode::Char('f')));
-            // The config editor is a WIDGET IN A PANE, so the window chords
-            // have to keep working through it — otherwise its own pane could
-            // not be closed, moved or split, which is the whole difference
-            // between a widget and the overlay it used to be. It claims bare
-            // keys only; `$mod` is the window manager's at every level.
+            // A WIDGET IN A PANE keeps the window chords working through it —
+            // otherwise its own pane could not be closed, moved or split, which
+            // is the whole difference between a widget and the overlay it used
+            // to be. Such a surface claims BARE keys only; `$mod` is the window
+            // manager's at every level, and that reservation is precisely what
+            // lets it claim every bare key there is.
+            //
+            // Four of them now: the config editor and its source dropdown, and
+            // a row-action menu and its parameter form. The row menu is drawn
+            // inside the pane it was opened on and is the same kind of thing —
+            // a menu that trapped the operator in a pane they could not zoom or
+            // close would be the overlay behaviour this rule exists to prevent.
+            let in_pane = matches!(
+                owner,
+                Owner::Form | Owner::Dropdown | Owner::RowMenu | Owner::RowForm
+            );
             assert_eq!(
                 app.fullscreen,
-                matches!(owner, Owner::Form | Owner::Dropdown),
+                in_pane,
                 "{owner:?}: `alt-f` must {} while it owns the keyboard",
-                if matches!(owner, Owner::Form | Owner::Dropdown) {
+                if in_pane {
                     "still act — a widget claims bare keys only"
                 } else {
                     "be swallowed"
@@ -9339,6 +9663,10 @@ mod tests {
                 Owner::Rename => Some(("Rename", "App::rename")),
                 Owner::Form => Some(("Form", "App::configs")),
                 Owner::Dropdown => Some(("Dropdown", "App::configs")),
+                // Both hang off ONE `row_menu`: the form is a field of the menu
+                // that opened it, so there is one place a menu can be and no way
+                // for the two to disagree about which row is being acted on.
+                Owner::RowMenu | Owner::RowForm => Some(("RowMenu", "App::row_menu")),
                 Owner::None => None,
             })
             .collect();
@@ -9389,6 +9717,12 @@ mod tests {
                 // is no marker of its own to look for that the form does not
                 // already put on screen.
                 Owner::Dropdown => None,
+                // The menu is a list of the offers for the row, drawn over the
+                // pane; the fixture below gives it one called `probe`.
+                Owner::RowMenu => Some("probe"),
+                // The form is a titled modal in the middle of the pane, and its
+                // own footer names the keys that leave it.
+                Owner::RowForm => Some("esc cancel"),
                 // Not an overlay: a rename is drawn in place on the tab strip.
                 Owner::Rename | Owner::None => None,
             }
@@ -10381,6 +10715,12 @@ mod tests {
                 let c = app.configs.get_mut(&id).expect("the editor's own state");
                 c.picker.open = true;
                 c.picker.options = vec!["gen".into()];
+            }
+            // A table pane with a feed, a row under the cursor and an offer on
+            // it — the same fixture the drawn-owner sweep uses, so the two
+            // cannot disagree about what "a menu is open" means.
+            Owner::RowMenu | Owner::RowForm => {
+                open_row_menu_fixture(app, owner == Owner::RowForm);
             }
             // Nobody owns it — nothing to set up.
             Owner::None => {}
@@ -11576,7 +11916,63 @@ mod tests {
             Owner::Rename => app.do_action("rename", None),
             Owner::Help => app.help = true,
             Owner::Picker => app.do_action("add", None),
+            // A menu needs a table pane with a row under the cursor and at
+            // least one offer. Built from a real schema and a real point, so
+            // this exercises the same path Enter does rather than a shortcut
+            // that could keep passing after that path broke.
+            Owner::RowMenu | Owner::RowForm => {
+                open_row_menu_fixture(app, owner == Owner::RowForm);
+            }
             _ => {}
+        }
+    }
+
+    /// Put a table pane on screen with an action menu open on its first row.
+    ///
+    /// `with_form` chooses an offer that declares a param, so the form opens
+    /// too — the two owners differ only by that.
+    fn open_row_menu_fixture(app: &mut App, with_form: bool) {
+        use crate::node::schema::Schema;
+        let params = if with_form {
+            serde_json::json!([{"id": "n", "type": "integer"}])
+        } else {
+            serde_json::json!([])
+        };
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [{"id": "px", "type": "decimal"}],
+            "actions": [{"id": "probe", "label": "probe", "params": params}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"symbol": "AAPL"},
+                    "fields": {"px": "1"},
+                    "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish("gen", p).expect("landed");
+        }
+        // A table pane, focused.
+        app.tree
+            .add_widget(None, super::super::tile::WidgetSpec::new("table"));
+        let _ = frame(app, 120, 24);
+        // The FIRST Enter opens the menu on the row under the cursor.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.row_menu.is_some(), "the fixture did not open a menu");
+        if with_form {
+            // The SECOND chooses the offer. Because it declares a param, that
+            // opens the form rather than running the action — which is the
+            // distinction the whole feature turns on.
+            app.handle_key(key(KeyCode::Enter, false));
+            assert!(
+                app.row_menu.as_ref().is_some_and(|m| m.form.is_some()),
+                "the fixture did not open a form"
+            );
         }
     }
 

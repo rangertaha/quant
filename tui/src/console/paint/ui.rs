@@ -1002,6 +1002,132 @@ impl Select {
     }
 }
 
+/// A dropped-down LIST, drawn into `area`, highlight marked, windowed.
+///
+/// **The one positioned list in the console.** The config editor's source
+/// picker and a grid's row-action menu are the same object — a list that
+/// appears over content, scrolls under its highlight, and answers a click on
+/// the row the operator can see — and the second one was about to be written
+/// by hand. This module's own history is the argument: `window_start` says it
+/// was "the last hand-rolled copy of the rule, and it happened to be correct,
+/// which is precisely how a rule ends up with four implementations that all
+/// look fine until one of them drifts".
+///
+/// `area` is where the list MAY draw and the caller has already positioned it;
+/// this fills as much of it as the options need. The caller anchors, because
+/// only the caller knows what it is anchored to.
+///
+/// `details` is optional per row and right-aligned — what an option IS, beside
+/// what it is called. It gives way to the name when the box is narrow: a
+/// truncated name is a row you cannot identify, and a missing detail is only a
+/// row you know less about.
+///
+/// `area` includes the FRAME: two rows and two columns of it. A caller sizing
+/// the box has to budget for that, and the two here do.
+///
+/// Returns a hit box per DRAWN row, `(x0, x1, y, index)`, so a click lands on
+/// the choice on screen. Built from the window actually used rather than the
+/// stored `top` — a hit map built from the latter is off by however far the two
+/// disagree.
+pub fn dropdown(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    options: &[String],
+    details: &[String],
+    sel: usize,
+    top: usize,
+) -> Vec<(u16, u16, u16, usize)> {
+    let mut hits = Vec::new();
+    if area.width < 3 || area.height < 3 {
+        return hits;
+    }
+    // **A FRAME, in the accent.** Without one the list was a run of text in
+    // `theme.panel` over a pane in `theme.bg`, and those two differ by four
+    // points of blue — invisible in practice, so a menu dropped over a dense
+    // table read as the table's own rows with different words in them.
+    //
+    // The accent rather than the muted border colour because a dropped list
+    // OWNS THE KEYBOARD while it is up, and the accent is what this theme uses
+    // for "focus borders, selection, anything live". A floating thing that is
+    // taking every keystroke should not be drawn as quietly as a divider.
+    //
+    // `Clear` first: the block paints its own ground, but the cells it does not
+    // cover would otherwise still hold whatever was drawn under them.
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.border(true))
+        .style(theme.panel());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = (inner.height as usize).min(options.len());
+    if rows == 0 || inner.width == 0 {
+        return hits;
+    }
+    let area = inner;
+    let scroll = options.len() > rows;
+    let text_w = area.width.saturating_sub(if scroll { 3 } else { 2 }) as usize;
+    // The window is derived from the SELECTION and the rows actually on offer,
+    // not taken from the stored `top`: a caller may have been given fewer rows
+    // than it scrolled against, and then stepping the highlight past the last
+    // visible row moves something off the bottom of the box — the operator
+    // presses down, nothing changes, and Enter chooses a row they never saw
+    // highlighted.
+    let top = window_start(top, sel, rows, options.len());
+
+    for (row, idx) in (top..options.len()).take(rows).enumerate() {
+        let on = idx == sel;
+        let base = if on {
+            theme.cursor()
+        } else {
+            Style::default().bg(theme.panel).fg(theme.text)
+        };
+        let detail = details.get(idx).map(String::as_str).unwrap_or("");
+        // COLUMNS, not characters: an option is operator text and a wide one
+        // padded by characters overruns the box.
+        let detail_w = if detail.is_empty() || text_w < 24 {
+            0
+        } else {
+            (super::text::cols(detail) + 2).min(text_w / 2)
+        };
+        let name_w = text_w.saturating_sub(detail_w);
+        let shown = super::text::truncate(&options[idx], name_w);
+        let pad = name_w.saturating_sub(super::text::cols(&shown));
+        let mut spans = vec![
+            // A tick on the highlighted row: the list is a CHOICE, and a
+            // highlight alone reads as a cursor rather than a selection.
+            Span::styled(if on { " \u{25b8}" } else { "  " }, base),
+            Span::styled(shown, base),
+            Span::styled(" ".repeat(pad), base),
+        ];
+        if detail_w > 0 {
+            spans.push(Span::styled(
+                super::text::pad(&super::text::truncate(detail, detail_w), detail_w, true),
+                // Muted even on the highlighted row: it is context for the
+                // choice, not part of what is being chosen.
+                if on { base } else { base.fg(theme.muted) },
+            ));
+        }
+        if scroll {
+            let thumb = (row * options.len()) / rows;
+            let here = thumb >= top && thumb < top + rows;
+            spans.push(Span::styled(
+                if here { "\u{2590}" } else { "\u{2502}" },
+                base.fg(theme.accent),
+            ));
+        }
+        let y = area.y + row as u16;
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        hits.push((area.x, area.x + area.width.saturating_sub(1), y, idx));
+    }
+    hits
+}
+
 /// A **form**: an ordered set of focusable rows with a moving selection.
 ///
 /// The console had this shape in three places already (the entity form, the

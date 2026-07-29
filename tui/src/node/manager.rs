@@ -41,7 +41,7 @@
 //! [`Status`].
 
 use std::collections::VecDeque;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -165,6 +165,62 @@ impl Status {
     }
 }
 
+/// Where a line to a running node is written.
+///
+/// The manager parks each live child's stdin here under its node name, and the
+/// console writes to it — that is how an action chosen on a row reaches the
+/// process that offered it. Shared as a handle rather than reached through the
+/// manager because the console owns the manager only inside `run`, while a menu
+/// has to deliver from wherever it is.
+///
+/// A node that is not running is simply absent from the map, so delivering to
+/// one FAILS WITH A REASON instead of blocking on a pipe nobody reads.
+#[derive(Debug, Clone, Default)]
+pub struct Inboxes(Arc<Mutex<std::collections::BTreeMap<String, std::process::ChildStdin>>>);
+
+impl Inboxes {
+    pub fn new() -> Inboxes {
+        Inboxes::default()
+    }
+
+    /// Write one JSONL line to `node`. `Err` says why it did not go.
+    ///
+    /// FLUSHED per line, for the same reason a node flushes its own output: a
+    /// control line sitting in a block buffer is an action that looks taken and
+    /// has not been.
+    pub fn send(&self, node: &str, line: &serde_json::Value) -> Result<(), String> {
+        let mut g = self
+            .0
+            .lock()
+            .map_err(|_| "the inbox lock is poisoned".to_string())?;
+        let w = g
+            .get_mut(node)
+            .ok_or_else(|| format!("`{node}` is not running"))?;
+        // A closed pipe means the node died between the menu opening and the
+        // action being chosen. Saying so beats a silent no-op.
+        writeln!(w, "{line}")
+            .and_then(|()| w.flush())
+            .map_err(|e| format!("`{node}` did not take it: {e}"))
+    }
+
+    /// Is there anywhere to send to?
+    pub fn has(&self, node: &str) -> bool {
+        self.0.lock().map(|g| g.contains_key(node)).unwrap_or(false)
+    }
+
+    fn park(&self, node: &str, w: std::process::ChildStdin) {
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(node.to_string(), w);
+        }
+    }
+
+    fn clear(&self, node: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            g.remove(node);
+        }
+    }
+}
+
 /// One supervised node.
 struct Running {
     name: String,
@@ -183,6 +239,7 @@ struct Running {
 /// Runs nodes and streams what they say onto the bus.
 pub struct Manager {
     bus: Arc<Mutex<Bus>>,
+    inboxes: Inboxes,
     nodes: Vec<Running>,
 }
 
@@ -191,8 +248,14 @@ impl Manager {
     pub fn new(bus: Arc<Mutex<Bus>>) -> Manager {
         Manager {
             bus,
+            inboxes: Inboxes::new(),
             nodes: Vec::new(),
         }
+    }
+
+    /// Where to write a line to a running node.
+    pub fn inboxes(&self) -> Inboxes {
+        self.inboxes.clone()
     }
 
     /// The bus these nodes publish onto.
@@ -246,7 +309,12 @@ impl Manager {
                     Arc::clone(&stop),
                     Arc::clone(&child),
                 );
-                move || supervise(&name, kind, &argv, &config, &bus, &status, &stop, &child)
+                let inboxes = self.inboxes.clone();
+                move || {
+                    supervise(
+                        &name, kind, &argv, &config, &bus, &status, &stop, &child, &inboxes,
+                    )
+                }
             })
             .ok();
 
@@ -338,6 +406,7 @@ fn supervise(
     status: &Arc<Mutex<Status>>,
     stop: &Arc<AtomicBool>,
     slot: &Arc<Mutex<Option<std::process::Child>>>,
+    inboxes: &Inboxes,
 ) {
     let mut attempt: u32 = 0;
 
@@ -382,6 +451,13 @@ fn supervise(
                 .ok()
         });
 
+        // Its stdin, kept OPEN and parked under the node's name. The config has
+        // already gone down it; what follows are the actions an operator
+        // chooses. Closing it here — which is what a validation run does — would
+        // make every action a node declares undeliverable.
+        if let Some(w) = child.stdin.take() {
+            inboxes.park(name, w);
+        }
         let out = child.stdout.take();
         // Park the child where `shutdown` can reach it.
         if let Ok(mut g) = slot.lock() {
@@ -393,7 +469,10 @@ fn supervise(
             read_stream(name, out, bus, status, stop);
         }
 
-        // The reader returned: the node closed stdout, or we killed it.
+        // The reader returned: the node closed stdout, or we killed it. Its
+        // inbox goes with it — a handle to a dead process would accept an action
+        // and drop it.
+        inboxes.clear(name);
         let code = slot
             .lock()
             .ok()
