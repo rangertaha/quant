@@ -668,6 +668,11 @@ pub struct Grid {
     /// operator was on has genuinely gone.
     sel: Option<String>,
     /// Cursor column, an index into the *visible* columns.
+    ///
+    /// STORED raw and READ through [`Grid::cur_col`], which clamps it to the
+    /// column set it is being read against. It is only re-clamped in `clamp`,
+    /// and the edit-mode branches return before reaching it — so between hiding
+    /// a column and the next ordinary key this number can point past the end.
     col: usize,
     /// Which of the two cursors is currently DRAWN — see [`Highlight`].
     highlight: Highlight,
@@ -1221,6 +1226,28 @@ impl Grid {
         out
     }
 
+    /// WHICH COLUMN THE CURSOR IS ON, as an index into a set of `ncols` visible
+    /// columns — the single answer every reader of the column cursor uses.
+    ///
+    /// `self.col` is raw and can outrun the visible set: hiding a column in the
+    /// editor returns through `config_changed`, and leaving edit mode returns
+    /// too, so neither reaches `clamp`. Only the NEXT ordinary key repairs the
+    /// index.
+    ///
+    /// While the readers each clamped for themselves — or did not — they
+    /// disagreed for exactly that window, and the two that mattered were the
+    /// header mark and `Enter`. `render` drew the mark on the last column;
+    /// `Enter` read `self.col` raw, `cols.get` returned `None`, the match arm
+    /// fell through, and the grid returned `Ignored`: no action menu, and the
+    /// key went on to the host widget as if the operator had never marked a
+    /// column. Nothing on screen said why, and pressing it a second time worked.
+    ///
+    /// So it is a function, not a second clamp: the mark and the action cannot
+    /// disagree if they cannot answer separately.
+    fn cur_col(&self, ncols: usize) -> usize {
+        self.col.min(ncols.saturating_sub(1))
+    }
+
     /// The visible columns: the effective order, minus hidden ones.
     fn visible_columns<'a>(&self, columns: &'a [Column]) -> Vec<&'a Column> {
         self.ordered_columns(columns)
@@ -1434,7 +1461,9 @@ impl Grid {
                 // operator marked the column for a reason.
                 Highlight::Col if any => {
                     let cols = self.visible_columns(columns);
-                    if let Some(c) = cols.get(self.col) {
+                    // `cur_col`, not `self.col` — the column the operator can
+                    // SEE marked is the one this acts on. See `cur_col`.
+                    if let Some(c) = cols.get(self.cur_col(cols.len())) {
                         return GridEvent::Act {
                             keys: Vec::new(),
                             column: Some(c.key.clone()),
@@ -2011,7 +2040,7 @@ impl Grid {
         // worked and the operator had no way to tell: pressing `l` on a table
         // whose columns all fit changed nothing visible at all, which reads as
         // "columns cannot be selected".
-        let cur_col = self.col.min(vcols.len().saturating_sub(1));
+        let cur_col = self.cur_col(vcols.len());
         // Marked only when the COLUMN is the marked axis. Lit while the row was
         // marked, the header pointed at a column the operator was not on and
         // put a second answer to "what am I on" beside the row bar.
@@ -2210,7 +2239,7 @@ impl Grid {
         }
         let budget = self.area_w as usize;
         // Grow a window around the cursor column until the budget is used.
-        let mut start = self.col.min(total - 1);
+        let mut start = self.cur_col(total);
         let mut end = start + 1;
         let mut used = widths[start];
         // Extend right first, then left.
@@ -3704,6 +3733,97 @@ mod tests {
         let notices = next.take_notices();
         assert_eq!(notices.len(), 1, "the new one is said: {notices:?}");
         assert!(notices[0].message.contains("alerts"), "{notices:?}");
+    }
+
+    /// `Enter` acts on the column the header MARKS, even right after the
+    /// visible set shrank under the cursor.
+    ///
+    /// Regression: `render` drew the mark at `col.min(len-1)` and the `Enter`
+    /// arm read `col` raw. `col` is re-clamped only in `clamp`, which the
+    /// edit-mode branches return before reaching — so hiding the last column
+    /// from the editor left `col` one past the end. The header marked the new
+    /// last column; `cols.get(col)` was `None`, the arm fell through, and the
+    /// grid returned `Ignored`: no action menu, and the key went on to the host
+    /// widget instead. The next key repaired the index, so pressing `Enter`
+    /// again worked and nothing on screen ever explained the first press.
+    #[test]
+    fn enter_acts_on_the_column_the_header_marks_after_one_is_hidden() {
+        let c = cols(&["a", "b", "c", "d", "e"]);
+        let r = rows(&[("r1", &["1", "2", "3", "4", "5"])]);
+        let cfg: BTreeMap<String, Value> = [(
+            "actions".to_string(),
+            serde_json::json!([{"id": "open", "label": "Open", "event": "row.open"}]),
+        )]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+        g.set_area(80, 10);
+
+        // Onto the last column: the mark is on the COLUMN axis, at index 4.
+        for _ in 0..4 {
+            assert_eq!(g.handle_key(chord('l'), &c, &r), GridEvent::Consumed);
+        }
+
+        // Edit the pane and hide that very column — five `j` would land on it,
+        // four leaves the editor cursor on `e`, the fifth column.
+        assert_eq!(g.handle_key(chord('e'), &c, &r), GridEvent::Consumed);
+        for _ in 0..4 {
+            assert_eq!(g.handle_key(chord('j'), &c, &r), GridEvent::Consumed);
+        }
+        assert!(
+            matches!(
+                g.handle_key(chord(' '), &c, &r),
+                GridEvent::ConfigChanged(_)
+            ),
+            "space hides the column under the editor cursor"
+        );
+        assert_eq!(g.visible_columns(&c).len(), 4, "one fewer column is drawn");
+        // Back to normal mode — the branch that also returns without clamping.
+        assert_eq!(
+            g.handle_key(
+                Chord {
+                    code: KeyCode::Esc,
+                    ctrl: false,
+                    alt: false
+                },
+                &c,
+                &r
+            ),
+            GridEvent::Consumed
+        );
+
+        // What the operator SEES marked: the one header that is not muted.
+        let drawn = g.render(&c, &r);
+        let header = &drawn[0];
+        let marked: Vec<&str> = header
+            .cells
+            .iter()
+            .filter(|cell| cell.tone != Tone::Muted)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert_eq!(
+            marked,
+            vec!["D"],
+            "the header marks the last visible column"
+        );
+
+        // And what `Enter` acts on is that same column — not nothing.
+        assert_eq!(
+            g.handle_key(
+                Chord {
+                    code: KeyCode::Enter,
+                    ctrl: false,
+                    alt: false
+                },
+                &c,
+                &r
+            ),
+            GridEvent::Act {
+                keys: Vec::new(),
+                column: Some("d".to_string()),
+            },
+            "the marked column is the column the action menu opens on"
+        );
     }
 
     /// **The ACTIONS list is everything the pane knows about**, and each entry
