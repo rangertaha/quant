@@ -20,6 +20,8 @@
 //! testable without a subprocess or a terminal, which is the seam the old data
 //! layer never had.
 //!
+//! - [`bus`] — shared state on a clock: last-per-series plus a bounded log
+//!   with cursors. No subscriber queues.
 //! - [`config`] — a node's stored answers to its own declared params, with the
 //!   manifest as their schema.
 //! - [`point`] — the point model, the derived row key, exact decimals.
@@ -32,6 +34,7 @@
 //!   above and says which line and which field. The contract used to be prose,
 //!   and the only way to find out you had broken it was an empty pane.
 
+pub mod bus;
 pub mod config;
 pub mod point;
 pub mod registry;
@@ -39,6 +42,7 @@ pub mod schema;
 pub mod validate;
 pub mod wire;
 
+pub use bus::{Bus, Cursor, Topic};
 pub use config::NodeConfig;
 pub use point::{Decimal, FieldValue, Point};
 pub use registry::{Entry, Kind};
