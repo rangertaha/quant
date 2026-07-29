@@ -52,6 +52,50 @@ An unrecognised command is **reported on stderr**, never ignored: a control
 channel that silently drops what it does not understand is worse than none,
 because the operator sees the action fire and nothing happen.
 
+## `news` — an endless news wire
+
+Headlines with sentiment, six topic weights and full metadata: `age`,
+`age_secs`, `asset`, `asset_class`, `sentiment`, `slant`, `source`, `title`,
+`description`, `authors`, `byline`, `pubdate`, `moddate`, `time`,
+`topic1`..`topic6`, `topics`.
+
+```sh
+python3 services/news.py --seed 3 --count 5        # five and exit
+python3 services/news.py --rate 20                 # forever
+python3 services/news.py --slant bearish --asset BTC
+```
+
+**Sentiment, wording and topics are drawn together.** A score is never
+sprinkled onto a random headline: a story is chosen from a bullish, bearish or
+neutral pool and takes its score from that pool's band, so "sell-off deepens"
+can never come out tagged `+0.7`. The console's own news widget
+(`src/console/widget/news.rs`) states the reason — a mock whose columns
+contradict each other is worse than no mock, because it teaches the operator to
+distrust the column rather than the data.
+
+The topic weights follow the same rule. `topic1..topic6` are a **distribution
+over six named topics summing to 1**, with the mass on what the story is
+actually about — so a regulatory headline peaks on `topic2` and sorting a
+console by it means something. `topics` ships the names alongside, so no
+consumer has to hardcode the order.
+
+Two details worth knowing, both of which exist to catch a real bug:
+
+- `pubdate`/`moddate`/`time` are RFC 3339 **with the offset spelled out**. A
+  naive timestamp is the bug that only appears when the operator is in another
+  timezone.
+- `moddate` is sometimes noticeably later than `pubdate` — a corrected story is
+  exactly the case that column exists to show.
+
+| Action | Line | What it does |
+|---|---|---|
+| Pause / Resume | `pause`, `resume` | stop and start the wire |
+| Headlines per second | `rate 20` | floored at 0.01, capped at 500 |
+| Publish one now | `breaking` | one story regardless of rate |
+| One slant only | `slant bearish`, `slant all` | for testing sentiment rules |
+| Follow one asset | `asset BTC`, `asset all` | narrow the wire |
+| Status | `status` | count, rate, seed, filters — to stderr |
+
 ### The contract
 
 - **stdout** is data, one JSON object per line, flushed per line. Nothing else

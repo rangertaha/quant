@@ -1,0 +1,70 @@
+# A synthetic news wire — headlines with sentiment, topics and full metadata.
+#
+# The name is the FILE STEM: this is `news`. See
+# docs/planning/task-manager.md for the schema.
+
+kind  = "service"
+cmd   = ["python3", "news.py"]
+cwd   = "."
+group = "generators"              # the same lane as `gen`
+
+on = []
+
+pipe_to = []
+after   = []
+
+env = { PYTHONUNBUFFERED = "1" }
+env_from = []
+
+# --- what an operator can do to it while it runs ---------------------------
+#
+# Each writes its `command` plus arguments to news.py's STDIN.
+
+[[action]]
+id      = "pause"
+label   = "Pause the wire"
+grids   = ["news", "data"]
+command = "pause"
+
+[[action]]
+id      = "resume"
+label   = "Resume the wire"
+grids   = ["news", "data"]
+command = "resume"
+
+# `:news rate 20`. A wire is normally slow; the interesting behaviour is at the
+# ends, so this is the knob worth exposing.
+[[action]]
+id      = "rate"
+label   = "Headlines per second"
+grids   = ["news", "data"]
+command = "rate"
+
+# One story NOW, whatever the rate — for testing "newest on top" without
+# waiting out the cadence.
+[[action]]
+id      = "breaking"
+label   = "Publish one now"
+grids   = ["news", "data"]
+command = "breaking"
+
+# `:news slant bearish` — a one-sided tape, for testing highlight and alert
+# rules written against the sentiment column.
+[[action]]
+id      = "slant"
+label   = "Emit one slant only"
+grids   = ["news"]
+command = "slant"
+
+# `:news asset BTC`, `:news asset all`.
+[[action]]
+id      = "asset"
+label   = "Follow one asset"
+grids   = ["news", "data"]
+command = "asset"
+
+[[action]]
+id      = "status"
+label   = "What is it doing"
+grids   = ["news", "data"]
+command = "status"
