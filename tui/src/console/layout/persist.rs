@@ -329,7 +329,18 @@ pub fn load(path: &Path) -> Loaded {
             // From the POSITION, before normalizing: this is the tiling tree, so
             // it is the workspace strip, and the floats are not. The flag is not
             // in the file — a file that disagreed could only be wrong.
-            tree.set_workspace_root(true);
+            //
+            // `make_workspace_root`, not `set_workspace_root`: the file may hold
+            // a BARE LEAF as its tree (`{"tree":{"widget":"health"}}` — the
+            // shape this module's own tests write), and the mark, `fixed` and
+            // the layout are all no-ops on a leaf. That booted a console whose
+            // root was neither the strip nor fixed: top-level panes stopped
+            // being wrapped into workspaces, a pane could be promoted to sit
+            // beside them, and the first `add` replaced the strip with a plain
+            // dynamic split for good. Wrapped rather than refused — the file
+            // parses, so nothing would recover it, and an operator's layout is
+            // not ours to set aside over a shape we can repair.
+            tree.make_workspace_root();
             tree.normalize();
             for f in &mut floats {
                 f.tile.set_workspace_root(false);
@@ -531,6 +542,65 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// **A file whose tree is a BARE LEAF still boots the workspace strip.**
+    ///
+    /// Regression: `load` marked the root with `set_workspace_root(true)`, which
+    /// answers `false` on a `Tile::Leaf` and was called for its effect — as were
+    /// `set_fixed` and `set_layout_here` at the other install site. The file
+    /// parses, so nothing recovered it to a default, and the console booted with
+    /// a root that was neither the strip nor fixed: `normalize` stopped wrapping
+    /// top-level panes into workspaces, `move_focused`'s promotion guard
+    /// (`parent.is_empty() && self.is_fixed()`) was off so a pane could be
+    /// pushed out to sit BESIDE the workspaces, and the first `add_widget` took
+    /// the leaf-root path and replaced the strip with a plain dynamic `Cols`
+    /// split — for good, since the next save wrote that back.
+    ///
+    /// Wrapped, not refused: the operator's pane is fine and only the shape
+    /// around it is not.
+    #[test]
+    fn a_bare_leaf_root_is_wrapped_into_the_workspace_strip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("tree.json");
+        std::fs::write(&p, r#"{"version":1,"tree":{"widget":"health"}}"#).expect("write");
+
+        let got = load(&p);
+        assert!(!got.recovered, "it parses — nothing to recover from");
+        assert!(
+            !dir.path().join("tree.json.bad-1").exists(),
+            "and the operator's layout was not set aside"
+        );
+        assert_eq!(got.tree.pane_count(), 1, "the pane came back");
+        assert!(
+            got.tree.is_workspace_root(),
+            "the root is THE workspace strip"
+        );
+        assert!(got.tree.is_fixed(), "and it is pinned, like every strip");
+        match &got.tree {
+            Tile::Split {
+                layout, children, ..
+            } => {
+                assert_eq!(*layout, SplitLayout::Tabbed, "workspaces are numbered tabs");
+                assert_eq!(children.len(), 1);
+                assert!(
+                    !children[0].is_leaf(),
+                    "and the pane sits in a workspace CONTAINER, the way normalize \
+                     wraps every bare top-level leaf"
+                );
+            }
+            Tile::Leaf { .. } => panic!("the root is still a bare leaf"),
+        }
+
+        // The consequence that made it permanent: adding a pane must go INTO
+        // the strip, not replace it with a plain split.
+        let mut tree = got.tree;
+        tree.add_widget(None, WidgetSpec::new("runs"));
+        assert!(
+            tree.is_workspace_root() && tree.is_fixed(),
+            "the strip survives the first `add`"
+        );
+        assert_eq!(tree.pane_count(), 2);
+    }
+
     /// **A layout file with no `version` LOADS — it is older, not corrupt.**
     ///
     /// Absent meant a failed deserialize, and `load` routes that to

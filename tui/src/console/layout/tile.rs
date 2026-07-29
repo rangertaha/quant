@@ -364,9 +364,42 @@ impl Tile {
     /// out from under an operator who meant to rearrange one pane.
     pub fn root() -> Tile {
         let mut t = Tile::split(SplitLayout::Tabbed, Vec::new());
-        t.set_fixed(true);
-        t.set_workspace_root(true);
+        t.make_workspace_root();
         t
+    }
+
+    /// Make this tree THE WORKSPACE STRIP — the whole of what that means, in
+    /// one call, for every place a tree is installed as the tiling layer.
+    ///
+    /// Three properties, and a leaf can hold none of them: `set_fixed`,
+    /// `set_layout_here` and `set_workspace_root` each answer `false` on a
+    /// `Tile::Leaf` and were each called for their effect, so a bare leaf
+    /// arriving here became a root that was neither the strip nor fixed — with
+    /// nothing returning an error and nothing on screen saying so. What follows
+    /// from that is not subtle: [`Tile::normalize`] stops wrapping top-level
+    /// panes into workspaces (it wraps only under `is_workspace_root`), the
+    /// promotion guard in [`Tile::move_focused`] (`parent.is_empty() &&
+    /// self.is_fixed()`) is off so a pane can be pushed out to sit BESIDE the
+    /// workspaces, and the first `add_widget` takes the `is_leaf_root` path and
+    /// replaces the root with a plain `Cols` split — `workspaces: false,
+    /// fixed: false` — permanently.
+    ///
+    /// A layout file holding a bare leaf as its tree is the way that happens
+    /// (`{"version":1,"tree":{"widget":"health"}}` parses fine, so nothing
+    /// recovers to a default), which is why this WRAPS rather than refuses:
+    /// see `d03070b` — an operator's arrangement is not ours to throw away over
+    /// a shape we can repair.
+    pub fn make_workspace_root(&mut self) {
+        if matches!(self, Tile::Leaf { .. }) {
+            // The pane becomes the strip's first workspace; `normalize` then
+            // wraps it in a workspace container the way it does for any bare
+            // leaf up here.
+            let taken = std::mem::replace(self, Tile::leaf("__tmp"));
+            *self = Tile::split(SplitLayout::Tabbed, vec![taken]);
+        }
+        self.set_fixed(true);
+        self.set_layout_here(SplitLayout::Tabbed);
+        self.set_workspace_root(true);
     }
 
     /// Whether this node's children are workspaces — see the field.
@@ -382,9 +415,11 @@ impl Tile {
 
     /// Mark (or unmark) this node as the workspace strip.
     ///
-    /// Called from exactly two kinds of place: [`Tile::root`], and wherever a
-    /// tree is INSTALLED as the tiling layer — `App::new` and `persist::load`.
-    /// A float is never marked, which is the whole point.
+    /// The MARK alone — installing a tree as the tiling layer means
+    /// [`Tile::make_workspace_root`], which is this plus the two properties
+    /// that travel with it and works on a leaf. This one answers `false` there
+    /// and is called for its effect, so reaching for it directly is how the
+    /// strip came to be unmarked; unmarking a float is what it is left for.
     pub fn set_workspace_root(&mut self, on: bool) -> bool {
         match self {
             Tile::Split { workspaces, .. } => {

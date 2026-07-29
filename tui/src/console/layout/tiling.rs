@@ -781,17 +781,20 @@ impl Owner {
 impl App {
     pub fn new(mut tree: Tile) -> App {
         // The root IS the workspace container, whoever built it: numbered tabs,
-        // pinned. Enforced here rather than in `Tile::root` so a tree that came
-        // from a saved layout — or from a test — cannot be a console whose
-        // workspace strip is a column nobody can change back.
-        tree.set_fixed(true);
-        tree.set_layout_here(SplitLayout::Tabbed);
-        // And it is THE workspace strip — the one node whose children are
-        // workspaces. Marked here, at the single funnel every tiling tree
-        // passes through, so it cannot be forgotten by a caller that built its
-        // root some other way. A float never comes through here, which is
-        // exactly why its root is not marked and gets the ordinary invariants.
-        tree.set_workspace_root(true);
+        // pinned, and THE strip — the one node whose children are workspaces.
+        // Enforced here rather than in `Tile::root` so a tree that came from a
+        // saved layout — or from a test — cannot be a console whose workspace
+        // strip is a column nobody can change back, and at the single funnel
+        // every tiling tree passes through so a caller that built its root some
+        // other way cannot forget it. A float never comes through here, which
+        // is exactly why its root is not marked and gets the ordinary
+        // invariants.
+        //
+        // One call, not the three setters it used to be: all three are no-ops
+        // on a `Tile::Leaf` and all three were called for their effect, so a
+        // bare leaf root — which a layout file can hold — passed through
+        // untouched. See `Tile::make_workspace_root`.
+        tree.make_workspace_root();
         // And SHAPED now, not at the first mutation: normalize is what wraps a
         // bare pane at the top level into a workspace. Leaving it until
         // something else happened to call it meant the console started with a
