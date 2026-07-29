@@ -1,10 +1,10 @@
 //! A node's stored configuration: the operator's choices against its manifest.
 //!
 //! A node declares `params`; the operator answers them; the answers live here.
-//! One file per node, TOML, at `<config>/console/nodes/<name>.toml` — the same
-//! directory and the same format as the console's own config files, because a
-//! node's settings are settings and giving them a second home would mean two
-//! places to look and two formats to remember.
+//! They are the `[params]` table of the node's file — see [`super::registry`],
+//! which owns the file itself. They are a SEPARATE table from the registration
+//! because a node may declare a param called `command` or `enabled`, and flat
+//! they would silently overwrite how the node is started.
 //!
 //! **The manifest is the schema for this file.** That is the whole point of the
 //! redesign: nothing about a node's configuration is written in Rust, so this
@@ -18,24 +18,11 @@
 //! wrong is exactly the one that did not read the rule.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
 use super::schema::{ParamSpec, ParamType, Schema};
-
-/// Where a node's config file lives, from its name.
-///
-/// The name is the node's, not the script's path — `gen.py`, `./bin/gen.py` and
-/// `/usr/local/bin/gen.py` are one node with one config, and keying off the
-/// path would give a node a different configuration depending on how it was
-/// launched.
-pub fn path_for(name: &str) -> PathBuf {
-    crate::client::paths::config_dir()
-        .join("console")
-        .join("nodes")
-        .join(format!("{}.toml", sanitize(name)))
-}
 
 /// A node's name reduced to one safe path segment.
 ///
@@ -94,18 +81,25 @@ impl NodeConfig {
         NodeConfig::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Parse TOML into JSON values, which is what the wire speaks.
-    pub fn parse(text: &str) -> Result<NodeConfig, String> {
-        let t: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
-        let table = match t {
-            toml::Value::Table(t) => t,
-            _ => return Err("a config file is a table of key = value".into()),
-        };
+    /// Build from the `[params]` table of a node's file.
+    pub fn from_table(table: toml::Table) -> NodeConfig {
         let mut values = BTreeMap::new();
         for (k, v) in table {
             values.insert(k, toml_to_json(v));
         }
-        Ok(NodeConfig { values })
+        NodeConfig { values }
+    }
+
+    /// Parse a bare TOML table of answers.
+    ///
+    /// For `--node-config <file>`, where the file is only the params — there is
+    /// no registration in it to keep apart.
+    pub fn parse(text: &str) -> Result<NodeConfig, String> {
+        let t: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+        match t {
+            toml::Value::Table(t) => Ok(NodeConfig::from_table(t)),
+            _ => Err("a config file is a table of key = value".into()),
+        }
     }
 
     /// The values to send, with declared defaults filled in for anything the

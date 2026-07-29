@@ -12,6 +12,7 @@
 
 use clap::Parser;
 
+use quantui::node::Kind;
 use quantui::{client, console};
 
 /// The one-line key summary at the foot of `--help`.
@@ -62,12 +63,19 @@ struct Cli {
 /// types four extra characters into forever.
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Check a node against the plugin contract and report what is wrong.
+    /// Manage TASK nodes — run once, produce, stop. Exiting is the result.
+    #[command(subcommand)]
+    Task(Verb),
+
+    /// Manage SERVICE nodes — stay up. Exiting is a fault.
+    #[command(subcommand)]
+    Service(Verb),
+
+    /// Check a stream against the plugin contract, from a pipe or a capture.
     ///
-    /// With no arguments it reads stdin, so a node can be piped at it. Given a
-    /// `.jsonl`/`.ndjson` file it replays a capture. Given anything else it
-    /// RUNS it — `quantui validate gen.py --count 5` — because the point is to
-    /// check a node you are writing.
+    /// For a node you have registered, `quantui service validate <name>` reads
+    /// its stored command and config. This is the unregistered case: a pipe
+    /// (`gen.py | quantui validate`) or a captured file.
     Validate {
         /// A capture to replay, or a node to run and its arguments.
         #[arg(
@@ -77,21 +85,83 @@ enum Command {
         )]
         args: Vec<String>,
 
-        /// Stop after this many lines.
-        ///
-        /// A service is defined by not exiting, so reading to EOF would only
-        /// ever terminate for nodes that are already well behaved.
-        #[arg(long, short = 'n', value_name = "N", default_value_t = 200)]
-        limit: usize,
-
-        /// The node's config file [default: <config>/console/nodes/<name>.toml].
-        #[arg(long, value_name = "FILE")]
-        node_config: Option<std::path::PathBuf>,
-
-        /// Ignore any stored config and validate the node as it starts bare.
-        #[arg(long, conflicts_with = "node_config")]
-        no_config: bool,
+        #[command(flatten)]
+        read: ReadOpts,
     },
+}
+
+/// How much to read, and with what configuration.
+#[derive(clap::Args, Debug, Clone)]
+struct ReadOpts {
+    /// Stop after this many lines.
+    ///
+    /// A service is defined by not exiting, so reading to EOF would only ever
+    /// terminate for nodes that are already well behaved.
+    #[arg(long, short = 'n', value_name = "N", default_value_t = 200)]
+    limit: usize,
+
+    /// A file of params to send instead of the node's stored ones.
+    #[arg(long, value_name = "FILE")]
+    node_config: Option<std::path::PathBuf>,
+
+    /// Send no configuration — check the node as it starts bare.
+    #[arg(long, conflicts_with = "node_config")]
+    no_config: bool,
+}
+
+/// What to do with a node. The same six for a task and for a service, because
+/// they are one kind of thing with one difference: what exiting means.
+#[derive(clap::Subcommand, Debug)]
+enum Verb {
+    /// Register a script, with any arguments it should always be started with.
+    Add {
+        /// The script or program.
+        #[arg(value_name = "SCRIPT")]
+        script: String,
+        /// Arguments it is always started with.
+        #[arg(
+            value_name = "ARGS",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<String>,
+        /// Replace an existing registration of the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check a registered node against the contract, with its stored config.
+    Validate {
+        /// A registered name, or a script to check without registering it.
+        #[arg(value_name = "NAME | SCRIPT")]
+        target: String,
+        #[command(flatten)]
+        read: ReadOpts,
+    },
+    /// Start a node and stream what it says to stdout.
+    Run {
+        /// A registered name, or a script to run without registering it.
+        #[arg(value_name = "NAME | SCRIPT")]
+        target: String,
+        #[command(flatten)]
+        read: ReadOpts,
+    },
+    /// Forget a node.
+    Remove {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Let the console start it.
+    Enable {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Keep it registered, but do not start it.
+    Disable {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Show every registered node of this kind.
+    List,
 }
 
 #[tokio::main]
@@ -104,14 +174,18 @@ async fn main() {
         client::paths::set_config_dir(dir);
     }
 
-    if let Some(Command::Validate {
-        args,
-        limit,
-        node_config,
-        no_config,
-    }) = cli.command
-    {
-        std::process::exit(validate(&args, limit, node_config, no_config));
+    match cli.command {
+        Some(Command::Task(v)) => std::process::exit(node_verb(Kind::Task, v)),
+        Some(Command::Service(v)) => std::process::exit(node_verb(Kind::Service, v)),
+        Some(Command::Validate { args, read }) => {
+            let source = quantui::node::validate::Source::from_args(&args);
+            let name = source_name(&source);
+            std::process::exit(match load_config(&name, &read) {
+                Ok(c) => validate(&source, &c, read.limit),
+                Err(code) => code,
+            });
+        }
+        None => {}
     }
 
     // The console owns the alternate screen and restores it on every exit path,
@@ -123,71 +197,324 @@ async fn main() {
     }
 }
 
-/// `quantui validate` — returns the process exit code.
+/// The name a source is configured under.
+fn source_name(source: &quantui::node::validate::Source) -> String {
+    use quantui::node::validate::Source;
+    match source {
+        Source::Run(a) => a.first().cloned().unwrap_or_default(),
+        Source::File(p) => p.display().to_string(),
+        Source::Stdin => String::new(),
+    }
+}
+
+/// The params to send: an explicit file, nothing, or the node's stored ones.
+///
+/// By the node's NAME, never by the path it was launched from — `gen.py`,
+/// `./bin/gen.py` and `/usr/local/bin/gen.py` are one node with one
+/// configuration, and keying off the path would give it a different one
+/// depending on how it was started.
+fn load_config(name: &str, read: &ReadOpts) -> Result<quantui::node::NodeConfig, i32> {
+    use quantui::node::{registry, NodeConfig};
+
+    if read.no_config {
+        return Ok(NodeConfig::default());
+    }
+    if let Some(path) = &read.node_config {
+        return match NodeConfig::load(path) {
+            Ok(c) => {
+                eprintln!("config: {}", path.display());
+                Ok(c)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                Err(2)
+            }
+        };
+    }
+    match registry::load(name) {
+        Ok(Some(e)) => {
+            eprintln!("config: {}", registry::path_for(name).display());
+            Ok(e.config())
+        }
+        // Not registered is not an error: checking a script before adding it is
+        // the normal first thing anyone does.
+        Ok(None) => Ok(NodeConfig::default()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            Err(2)
+        }
+    }
+}
+
+/// Validate a source and return the process exit code.
 ///
 /// Non-zero when anything FATAL was found, so this is usable in CI and in a
 /// pre-commit hook. Warnings do not fail it: a node printing a banner on stdout
 /// is worth telling someone about and is not a reason to break their build.
 fn validate(
-    args: &[String],
+    source: &quantui::node::validate::Source,
+    config: &quantui::node::NodeConfig,
     limit: usize,
-    node_config: Option<std::path::PathBuf>,
-    no_config: bool,
 ) -> i32 {
-    use quantui::node::{config, validate as v};
-
-    let source = v::Source::from_args(args);
-
-    // The node's stored config, by the node's NAME — `gen.py`, `./bin/gen.py`
-    // and `/usr/local/bin/gen.py` are one node with one configuration, so the
-    // path it was launched by must not decide which file is read.
-    let (config, config_from) = if no_config {
-        (config::NodeConfig::default(), None)
-    } else {
-        let path = node_config.unwrap_or_else(|| {
-            let name = match &source {
-                v::Source::Run(a) => a.first().cloned().unwrap_or_default(),
-                v::Source::File(p) => p.display().to_string(),
-                v::Source::Stdin => String::new(),
-            };
-            config::path_for(&name)
-        });
-        match config::NodeConfig::load(&path) {
-            Ok(c) => {
-                let found = path.exists().then(|| path.display().to_string());
-                (c, found)
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 2;
-            }
-        }
-    };
-    if let Some(p) = &config_from {
-        eprintln!("config: {p}");
-    }
+    use quantui::node::validate as v;
 
     // The STORED values, not the effective ones: declared defaults cannot be
     // applied yet, because the manifest that declares them has not arrived.
     // That is the real order and the console will follow it too — send what is
     // stored, learn what was declared, then reconcile.
-    let lines = match v::read_lines(&source, limit, &config.values) {
+    let lines = match v::read_lines(source, limit, &config.values) {
         Ok(l) => l,
         Err(e) => {
             // Name what it tried to do. "No such file or directory" on its own
             // does not say whether it looked for a capture or a program.
-            let what = match &source {
-                v::Source::Stdin => "read stdin".to_string(),
-                v::Source::File(p) => format!("read {}", p.display()),
-                v::Source::Run(a) => format!("run `{}`", a.join(" ")),
-            };
-            eprintln!("error: could not {what}: {e}");
+            eprintln!("error: could not {}: {e}", describe(source));
             return 2;
         }
     };
-    let report = v::validate(lines, &config);
+    let report = v::validate(lines, config);
     print!("{}", v::render(&report));
     i32::from(!report.ok())
+}
+
+fn describe(source: &quantui::node::validate::Source) -> String {
+    use quantui::node::validate::Source;
+    match source {
+        Source::Stdin => "read stdin".to_string(),
+        Source::File(p) => format!("read {}", p.display()),
+        Source::Run(a) => format!("run `{}`", a.join(" ")),
+    }
+}
+
+/// `quantui task|service <verb>`.
+///
+/// `kind` is checked against what is registered on every verb but `add`:
+/// operating on the wrong kind silently is worse than being told the noun does
+/// not match, and the two nouns exist precisely so the difference is visible.
+fn node_verb(kind: Kind, verb: Verb) -> i32 {
+    use quantui::node::{registry, validate as v};
+
+    match verb {
+        Verb::Add {
+            script,
+            args,
+            force,
+        } => {
+            let name = registry::name_of(&script);
+            match registry::load(&name) {
+                Ok(Some(existing)) if !force => {
+                    eprintln!(
+                        "error: `{name}` is already registered as a {} ({}). \
+                         Use --force to replace it.",
+                        existing.kind,
+                        existing.command.join(" ")
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    2
+                }
+                // Replacing KEEPS the params. The registration is what the
+                // operator asked to change; their answers to the node's
+                // questions are not, and silently clearing them is the class
+                // this codebase keeps paying for.
+                Ok(existing) => {
+                    let params = existing.map(|e| e.params).unwrap_or_default();
+                    let entry = registry::Entry {
+                        kind,
+                        command: registry::command_for(&script, &args),
+                        enabled: true,
+                        params,
+                    };
+                    match registry::save(&name, &entry) {
+                        Ok(p) => {
+                            println!("added {kind} `{name}` -> {}", entry.command.join(" "));
+                            println!("{}", p.display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            2
+                        }
+                    }
+                }
+            }
+        }
+
+        Verb::Validate { target, read } => {
+            let (source, config) = match resolve(kind, &target, &read) {
+                Ok(x) => x,
+                Err(code) => return code,
+            };
+            validate(&source, &config, read.limit)
+        }
+
+        Verb::Run { target, read } => {
+            let (source, config) = match resolve(kind, &target, &read) {
+                Ok(x) => x,
+                Err(code) => return code,
+            };
+            let v::Source::Run(argv) = &source else {
+                eprintln!("error: `{target}` is a capture, not something to run");
+                return 1;
+            };
+            match v::stream(argv, &config.values) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("error: could not run `{}`: {e}", argv.join(" "));
+                    2
+                }
+            }
+        }
+
+        // A file that does not PARSE can still be removed. Refusing would mean
+        // the one command that fixes a broken registration is the one command
+        // that requires it to be valid, leaving an operator to find the file
+        // themselves — and `list` has just told them it is broken.
+        Verb::Remove { name } => match registry::load(&name) {
+            Ok(None) => {
+                eprintln!("error: no node called `{name}`");
+                1
+            }
+            Ok(Some(e)) if e.kind != kind => {
+                eprintln!("error: `{name}` is a {}, not a {kind}", e.kind);
+                1
+            }
+            Ok(Some(_)) | Err(_) => match registry::remove(&name) {
+                // Says what went, because this takes the operator's stored
+                // answers with it. They asked for it — but they should be able
+                // to see afterwards exactly what was lost.
+                Ok(Some(p)) => {
+                    println!("removed {kind} `{name}` ({})", p.display());
+                    0
+                }
+                Ok(None) => {
+                    eprintln!("error: no node called `{name}`");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    2
+                }
+            },
+        },
+
+        Verb::Enable { name } => set_enabled(kind, &name, true),
+        Verb::Disable { name } => set_enabled(kind, &name, false),
+
+        Verb::List => {
+            let mut any = false;
+            for (name, parsed) in registry::all() {
+                match parsed {
+                    Ok(e) if e.kind == kind => {
+                        println!("{}", e.summary(&name));
+                        any = true;
+                    }
+                    Ok(_) => {}
+                    // A file that does not parse is SHOWN. Skipping it would
+                    // make a node the operator registered simply not appear,
+                    // which reads as "I never added it".
+                    Err(e) => {
+                        println!("{name:<16} {:<8} {e}", "broken");
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                println!("no {kind}s registered");
+            }
+            0
+        }
+    }
+
+    // `resolve` and `set_enabled` are below.
+}
+
+/// A registered name, or a script to use without registering it.
+///
+/// Checking a script before adding it is the normal first thing anyone does, so
+/// an unregistered target is not an error — it is run as given.
+fn resolve(
+    kind: Kind,
+    target: &str,
+    read: &ReadOpts,
+) -> Result<(quantui::node::validate::Source, quantui::node::NodeConfig), i32> {
+    use quantui::node::{registry, validate as v, NodeConfig};
+
+    match registry::load(target) {
+        Ok(Some(e)) if e.kind != kind => {
+            eprintln!("error: `{target}` is a {}, not a {kind}", e.kind);
+            Err(1)
+        }
+        Ok(Some(e)) => {
+            if !e.enabled {
+                // Warned, not refused: running a disabled node is exactly what
+                // an operator does while working out why they disabled it.
+                eprintln!("note: `{target}` is disabled; running it anyway");
+            }
+            let config = if read.no_config {
+                NodeConfig::default()
+            } else if let Some(p) = &read.node_config {
+                NodeConfig::load(p).map_err(|err| {
+                    eprintln!("error: {err}");
+                    2
+                })?
+            } else {
+                e.config()
+            };
+            Ok((v::Source::Run(e.command.clone()), config))
+        }
+        Ok(None) => {
+            let source = v::Source::from_args(&[target.to_string()]);
+            let config = load_config(&source_name(&source), read)?;
+            Ok((source, config))
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            Err(2)
+        }
+    }
+}
+
+fn set_enabled(kind: Kind, name: &str, enabled: bool) -> i32 {
+    use quantui::node::registry;
+    match registry::load(name) {
+        Ok(None) => {
+            eprintln!("error: no node called `{name}`");
+            1
+        }
+        Ok(Some(e)) if e.kind != kind => {
+            eprintln!("error: `{name}` is a {}, not a {kind}", e.kind);
+            1
+        }
+        Ok(Some(mut e)) => {
+            if e.enabled == enabled {
+                println!(
+                    "{kind} `{name}` is already {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+                return 0;
+            }
+            e.enabled = enabled;
+            match registry::save(name, &e) {
+                Ok(_) => {
+                    println!(
+                        "{} {kind} `{name}`",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    2
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
 }
 
 #[cfg(test)]
@@ -208,7 +535,6 @@ mod tests {
     /// this cannot pass on a spelling the console would not itself accept.
     #[test]
     fn the_help_text_only_advertises_real_bindings() {
-        // Every chord that starts a default binding, as `Chord` values.
         let bound: Vec<Chord> = default_bindings_with("alt")
             .into_iter()
             .filter_map(|b| b.seq.first().copied())
@@ -219,15 +545,9 @@ mod tests {
             bound.len()
         );
 
-        // The help is `KEYS: <chord> <words> · <chord> <words> · …`, and a
-        // chord may be a slash-separated group (`alt-v/alt-b`). Anything that
-        // parses as a chord is a claim; prose words do not parse and are
-        // skipped, which is what keeps this readable rather than a grammar.
         let mut checked = 0;
         for tok in KEYS_HELP.split_whitespace().flat_map(|t| t.split('/')) {
             let tok = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-            // `g t` and `F1` are single keys; `q` in "(or :q)" is a command,
-            // not a chord, and is covered by the command registry's own tests.
             if tok.is_empty() || tok.len() < 2 || !tok.contains('-') {
                 continue;
             }
@@ -245,6 +565,46 @@ mod tests {
             checked >= 6,
             "only {checked} chords checked; the help line's shape changed and this \
              test is no longer reading it"
+        );
+    }
+
+    /// Every subcommand is reachable and its arguments parse.
+    ///
+    /// A CLI defined by derive macros can compile with a shape that panics at
+    /// runtime — clap validates argument conflicts and positional ordering when
+    /// it BUILDS the command, not when the file compiles.
+    #[test]
+    fn the_command_tree_is_well_formed() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+    }
+
+    /// The six verbs exist under both nouns, because a task and a service are
+    /// one kind of thing with one difference.
+    #[test]
+    fn both_nouns_offer_the_same_verbs() {
+        use clap::CommandFactory;
+        let cmd = super::Cli::command();
+        let verbs = |noun: &str| -> Vec<String> {
+            let sub = cmd
+                .get_subcommands()
+                .find(|s| s.get_name() == noun)
+                .unwrap_or_else(|| panic!("`{noun}` is a subcommand"));
+            let mut v: Vec<String> = sub
+                .get_subcommands()
+                .map(|s| s.get_name().to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        let expected = [
+            "add", "disable", "enable", "list", "remove", "run", "validate",
+        ];
+        assert_eq!(verbs("task"), expected);
+        assert_eq!(
+            verbs("service"),
+            expected,
+            "the two nouns must not drift apart"
         );
     }
 }

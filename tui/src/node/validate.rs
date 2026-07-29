@@ -78,33 +78,83 @@ fn is_capture(path: &str) -> bool {
     )
 }
 
-/// Build the command for a node, interpreting a script through its interpreter.
+/// The process to spawn for an argv.
 ///
-/// A `.py` is run as `python3 file`, so `quantui validate gen.py` works on a
-/// checkout where the executable bit did not survive, and on Windows where
-/// there is no shebang. Anything else is executed as given and the OS reports
-/// what it thinks.
+/// The interpreter comes from [`super::registry::command_for`] — the SAME
+/// function that records it at `add` time. Two copies would mean `list` showing
+/// one command and `run` executing another, which is the kind of divergence
+/// nobody notices until it matters.
 fn command_for(argv: &[String]) -> std::process::Command {
-    let (program, args) = argv.split_first().expect("argv is never empty here");
-    let ext = Path::new(program)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let mut cmd = match ext.as_deref() {
-        Some("py") => {
-            let mut c = std::process::Command::new("python3");
-            c.arg(program);
-            c
-        }
-        Some("sh") => {
-            let mut c = std::process::Command::new("sh");
-            c.arg(program);
-            c
-        }
-        _ => std::process::Command::new(program),
-    };
-    cmd.args(args);
+    let (script, args) = argv.split_first().expect("argv is never empty here");
+    let full = super::registry::command_for(script, args);
+    let (program, rest) = full.split_first().expect("never empty");
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(rest);
     cmd
+}
+
+/// Start a node and stream its stdout straight through to ours.
+///
+/// **Streaming, not collected.** `run` is how an operator watches a feed, so a
+/// line has to appear when the node emits it, not when the process ends — and a
+/// service never ends. Each line is written and FLUSHED, so `quantui service
+/// run gen | head` and `… | grep` behave the way anyone would expect rather
+/// than sitting silent behind a full buffer.
+///
+/// Returns the child's exit code. A downstream reader closing the pipe (`head`)
+/// is a normal end, not an error: it exits 0 and stops the node, which is what
+/// closing a pipe means.
+pub fn stream(
+    argv: &[String],
+    config: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> std::io::Result<i32> {
+    use std::io::Write;
+
+    let mut child = command_for(argv)
+        .stdout(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    send_config(&mut child, config);
+
+    let out = child.stdout.take().expect("stdout was piped");
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    for line in std::io::BufReader::new(out).lines() {
+        let Ok(line) = line else { break };
+        // A broken pipe is `head` having seen enough. Stop the node and report
+        // success: treating it as a failure would make every `| head` an error.
+        if writeln!(w, "{line}").is_err() || w.flush().is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(0);
+        }
+    }
+    Ok(child.wait()?.code().unwrap_or(0))
+}
+
+/// Write the stored config to a child's stdin, then close it.
+///
+/// Sent unconditionally rather than only when a file exists, so "started with
+/// no configuration" and "started with an empty configuration" look the same to
+/// the node — otherwise its behaviour depends on whether a file happens to be
+/// on this machine.
+///
+/// Closing stdin matters: a node blocking on a read that will never come is
+/// indistinguishable from one that has hung.
+fn send_config(
+    child: &mut std::process::Child,
+    config: &std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    use std::io::Write;
+    if let Some(mut w) = child.stdin.take() {
+        let line = serde_json::json!({
+            "id": CONFIG_ID,
+            "event": "config.set",
+            "data": config,
+        });
+        let _ = writeln!(w, "{line}");
+        let _ = w.flush();
+    }
 }
 
 /// Read up to `limit` lines from `source`.
@@ -143,27 +193,7 @@ pub fn read_lines(
                 .stdout(std::process::Stdio::piped())
                 .stdin(std::process::Stdio::piped())
                 .spawn()?;
-            // The stored config goes in FIRST, before anything is read.
-            //
-            // Sent unconditionally rather than only when a file exists, because
-            // "the node was started with no configuration" and "the node was
-            // started with an empty configuration" have to look the same to the
-            // node, or its behaviour depends on whether a file happens to be on
-            // this machine.
-            //
-            // Then stdin is CLOSED. A node blocking on a read that will never
-            // come is indistinguishable from one that has hung, and the
-            // validator would wait out its whole limit for nothing.
-            if let Some(mut w) = child.stdin.take() {
-                let line = serde_json::json!({
-                    "id": CONFIG_ID,
-                    "event": "config.set",
-                    "data": config,
-                });
-                use std::io::Write;
-                let _ = writeln!(w, "{line}");
-                let _ = w.flush();
-            }
+            send_config(&mut child, config);
             let out = child.stdout.take().expect("stdout was piped");
             let lines: Vec<String> = std::io::BufReader::new(out)
                 .lines()

@@ -23,6 +23,8 @@
 //! - [`config`] — a node's stored answers to its own declared params, with the
 //!   manifest as their schema.
 //! - [`point`] — the point model, the derived row key, exact decimals.
+//! - [`registry`] — what nodes exist, how to start them, and whether they are
+//!   wanted. One file per node.
 //! - [`schema`] — the two closed type vocabularies, coercion, derived views.
 //! - [`wire`] — the JSONL envelopes, the reserved and guarded names, and the
 //!   not-JSON counting rule.
@@ -32,12 +34,14 @@
 
 pub mod config;
 pub mod point;
+pub mod registry;
 pub mod schema;
 pub mod validate;
 pub mod wire;
 
 pub use config::NodeConfig;
 pub use point::{Decimal, FieldValue, Point};
+pub use registry::{Entry, Kind};
 pub use schema::{ActionSpec, FieldSpec, FieldType, ParamSpec, ParamType, Schema, View};
 pub use wire::{Inbound, Inbox, Line, Outbound, WireError};
 

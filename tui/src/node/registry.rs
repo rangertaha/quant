@@ -1,0 +1,310 @@
+//! What nodes exist, how to start them, and whether they are wanted.
+//!
+//! One file per node, TOML, at `<config>/console/nodes/<name>.toml`:
+//!
+//! ```toml
+//! kind = "service"
+//! command = ["python3", "services/gen.py", "--rate", "10"]
+//! enabled = true
+//!
+//! [params]
+//! venue = "XNAS"
+//! ```
+//!
+//! **Registration and configuration are in one file but not in one table.**
+//! They were flat to begin with, which meant a node declaring a param called
+//! `command` or `enabled` would silently overwrite its own registration — the
+//! manifest is untrusted input, so a param can be called anything. Putting the
+//! operator's answers under `[params]` makes that unrepresentable rather than
+//! merely unlikely.
+//!
+//! **`kind` is a policy value, not two code paths.** A task and a service both
+//! stream in and out; the only difference is what exiting *means* — for a task
+//! it is the result, for a service it is a fault to retry. Everything else is
+//! shared, and the console itself is registered here too with a restart policy
+//! of `none`, which is why this is a field rather than an `if`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::config::{sanitize, NodeConfig};
+
+/// What exiting means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Runs, produces, stops. Exiting is the result.
+    Task,
+    /// Stays up. Exiting is a fault, and the policy decides what happens next.
+    Service,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Task => "task",
+            Kind::Service => "service",
+        }
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A registered node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub kind: Kind,
+    /// argv. Stored as a list, never as a shell string, so an argument
+    /// containing a space is one argument and nothing is ever handed to a
+    /// shell to re-split — which is also why a path with a space in it works
+    /// and why nothing here can be talked into running a second command.
+    pub command: Vec<String>,
+    /// Whether the console should start it. Absent means yes: a node that was
+    /// just added is wanted, or adding it was pointless.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// The operator's answers to the node's declared params.
+    #[serde(default)]
+    pub params: toml::Table,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Entry {
+    /// The params as the wire wants them.
+    pub fn config(&self) -> NodeConfig {
+        NodeConfig::from_table(self.params.clone())
+    }
+
+    /// A one-line summary for `list`.
+    pub fn summary(&self, name: &str) -> String {
+        format!(
+            "{:<16} {:<8} {:<9} {}",
+            name,
+            self.kind,
+            if self.enabled { "enabled" } else { "disabled" },
+            self.command.join(" ")
+        )
+    }
+}
+
+/// Where a node's file lives.
+pub fn path_for(name: &str) -> PathBuf {
+    dir().join(format!("{}.toml", sanitize(name)))
+}
+
+/// The directory holding every node's file.
+pub fn dir() -> PathBuf {
+    crate::client::paths::config_dir()
+        .join("console")
+        .join("nodes")
+}
+
+/// Read one node, or `None` if it is not registered.
+pub fn load(name: &str) -> Result<Option<Entry>, String> {
+    let p = path_for(name);
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    toml::from_str::<Entry>(&text)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Write one node, creating the directory if it is not there.
+pub fn save(name: &str, e: &Entry) -> Result<PathBuf, String> {
+    let p = path_for(name);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|err| format!("{}: {err}", d.display()))?;
+    }
+    let text = toml::to_string_pretty(e).map_err(|err| err.to_string())?;
+    std::fs::write(&p, text).map_err(|err| format!("{}: {err}", p.display()))?;
+    Ok(p)
+}
+
+/// Forget a node. Returns the path that was removed.
+pub fn remove(name: &str) -> Result<Option<PathBuf>, String> {
+    let p = path_for(name);
+    match std::fs::remove_file(&p) {
+        Ok(()) => Ok(Some(p)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+/// Every registered node, by name, in a stable order.
+///
+/// Sorted, so `list` does not reshuffle between runs for no reason — a listing
+/// that changes order every time cannot be diffed or scanned.
+pub fn all() -> Vec<(String, Result<Entry, String>)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir()) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(name) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // A file that does not parse is LISTED, with its error. Skipping it
+        // would mean a node an operator registered simply not appearing, which
+        // reads as "I never added it" rather than "it is broken".
+        let parsed = std::fs::read_to_string(&p)
+            .map_err(|e| e.to_string())
+            .and_then(|t| toml::from_str::<Entry>(&t).map_err(|e| e.to_string()));
+        out.push((name.to_string(), parsed));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The name a script would be registered under.
+///
+/// `services/gen.py`, `./gen.py` and `/usr/local/bin/gen.py` are one node with
+/// one name, so re-adding a node by a different path updates it rather than
+/// creating a second copy the operator then has to notice.
+pub fn name_of(script: &str) -> String {
+    sanitize(script)
+}
+
+/// How to start a script, with its interpreter if it needs one.
+///
+/// Kept here rather than worked out at spawn time so the stored `command` is
+/// the whole truth: `list` shows exactly what will run, and an operator can
+/// edit it. A registration that said `gen.py` and silently became
+/// `python3 gen.py` would be a command nobody could see.
+pub fn command_for(script: &str, args: &[String]) -> Vec<String> {
+    let ext = Path::new(script)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let mut argv = match ext.as_deref() {
+        Some("py") => vec!["python3".to_string(), script.to_string()],
+        Some("sh") => vec!["sh".to_string(), script.to_string()],
+        _ => vec![script.to_string()],
+    };
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> Entry {
+        Entry {
+            kind: Kind::Service,
+            command: vec!["python3".into(), "gen.py".into()],
+            enabled: true,
+            params: toml::Table::new(),
+        }
+    }
+
+    #[test]
+    fn an_entry_round_trips_through_toml() {
+        let mut e = entry();
+        e.params
+            .insert("venue".into(), toml::Value::String("XNAS".into()));
+        let text = toml::to_string_pretty(&e).expect("serialises");
+        let back: Entry = toml::from_str(&text).expect("parses");
+        assert_eq!(back, e);
+        assert!(
+            text.contains("[params]"),
+            "params are their own table: {text}"
+        );
+    }
+
+    /// The reason params live under their own table.
+    #[test]
+    fn a_param_cannot_overwrite_the_registration() {
+        // A node is free to declare a param called `command` — the manifest is
+        // untrusted input. Flat, that would replace the registration.
+        let text = r#"
+            kind = "task"
+            command = ["./real"]
+            enabled = false
+            [params]
+            command = "not the registration"
+            enabled = "neither is this"
+        "#;
+        let e: Entry = toml::from_str(text).expect("parses");
+        assert_eq!(e.command, ["./real"], "the registration is untouched");
+        assert!(!e.enabled);
+        assert_eq!(
+            e.params["command"].as_str(),
+            Some("not the registration"),
+            "and the param is still delivered to the node"
+        );
+    }
+
+    /// A node just added is wanted; absent means enabled.
+    #[test]
+    fn enabled_defaults_to_yes() {
+        let e: Entry = toml::from_str(
+            r#"kind = "task"
+            command = ["x"]"#,
+        )
+        .expect("parses");
+        assert!(e.enabled);
+    }
+
+    /// One node, one name, however it was launched.
+    #[test]
+    fn a_script_maps_to_one_name_whatever_path_names_it() {
+        for p in [
+            "gen.py",
+            "./gen.py",
+            "services/gen.py",
+            "/usr/local/bin/gen.py",
+        ] {
+            assert_eq!(name_of(p), "gen", "{p}");
+        }
+    }
+
+    /// The stored command is the whole truth — nothing is worked out later.
+    #[test]
+    fn the_interpreter_is_recorded_not_inferred_at_spawn() {
+        assert_eq!(
+            command_for("services/gen.py", &["--rate".into(), "10".into()]),
+            ["python3", "services/gen.py", "--rate", "10"]
+        );
+        assert_eq!(command_for("run.sh", &[]), ["sh", "run.sh"]);
+        assert_eq!(command_for("./node", &["-v".into()]), ["./node", "-v"]);
+    }
+
+    /// argv is a LIST. A shell string would re-split an argument containing a
+    /// space and would let a registration name a second command.
+    #[test]
+    fn an_argument_containing_a_space_stays_one_argument() {
+        let argv = command_for("./node", &["--label".into(), "two words".into()]);
+        assert_eq!(argv, ["./node", "--label", "two words"]);
+        let text = toml::to_string_pretty(&Entry {
+            command: argv.clone(),
+            ..entry()
+        })
+        .expect("serialises");
+        let back: Entry = toml::from_str(&text).expect("parses");
+        assert_eq!(back.command, argv);
+    }
+
+    #[test]
+    fn a_summary_line_says_what_it_is_and_whether_it_is_wanted() {
+        let mut e = entry();
+        assert!(e.summary("gen").contains("service") && e.summary("gen").contains("enabled"));
+        e.enabled = false;
+        assert!(e.summary("gen").contains("disabled"));
+        assert!(e.summary("gen").contains("python3 gen.py"));
+    }
+}
