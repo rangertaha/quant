@@ -1334,18 +1334,15 @@ impl App {
             self.input_owner(),
             Owner::Rename | Owner::Palette | Owner::CommandLine | Owner::Picker
         )
-        // `Form` and `Dropdown` are here for the same reason they no longer
-        // fall through to the keymap: the config editor is pinned to ONE pane,
-        // and a click that landed on the tree behind it would move the focus
-        // underneath an editor that cannot follow it. The mouse must not reach
-        // a state the keyboard is now unable to.
+        // `Form` and `Dropdown` are deliberately NOT here, for the same reason
+        // they no longer swallow window chords: the config editor is a widget
+        // in a pane, so a click must be able to reach the tree and focus
+        // something else. A modal that owned the pointer too could not be
+        // clicked out of, and its own pane could not be focused away from.
         //
-        // It costs nothing today — the editor returns tab and button hit boxes
-        // from its render and NOTHING routes clicks to them yet, so there is no
-        // click behaviour to lose. Whoever wires that up claims the click
-        // BEFORE this guard, the way the painter draws the editor before the
-        // tree; the comment that used to sit here described exactly that order
-        // for a handler that has since been deleted.
+        // This comment used to say the opposite — it claimed both were listed —
+        // while the `matches!` above had already dropped them. The prose was
+        // the half left behind when the editor stopped being an overlay.
     }
 
     /// **Which LEVEL the keyboard is resolving at** — the console's half of the
