@@ -31,7 +31,7 @@
 
 use serde_json::Value;
 
-use super::super::paint::ui::{FocusList, Select, TextInput};
+use super::super::paint::ui::{FocusList, Menu, Picked, Select, TextInput};
 use crate::node::schema::{ActionSpec, ParamSpec, ParamType};
 
 /// One entry on the menu, wherever it came from.
@@ -250,8 +250,10 @@ pub struct RowMenu {
     /// Where the row was drawn, so the dropdown can hang off it.
     pub row_y: u16,
     pub offers: Vec<Offer>,
-    pub sel: usize,
-    pub top: usize,
+    /// The list half — which row is highlighted, how far it has scrolled, and
+    /// what a keystroke means. Shared with the config editor's source picker
+    /// and the topic picker, so all three answer the same keys.
+    pub menu: Menu,
     pub form: Option<Form>,
 }
 
@@ -281,25 +283,23 @@ pub struct Submission {
 
 impl RowMenu {
     pub fn open(pane: u64, row_key: String, row_y: u16, offers: Vec<Offer>) -> RowMenu {
+        let menu = Menu::new(
+            offers.iter().map(|o| o.label.clone()).collect(),
+            offers.iter().map(Offer::detail).collect(),
+        );
         RowMenu {
             pane,
             row_key,
             row_y,
             offers,
-            sel: 0,
-            top: 0,
+            menu,
             form: None,
         }
     }
 
-    /// The labels the dropdown draws.
-    pub fn labels(&self) -> Vec<String> {
-        self.offers.iter().map(|o| o.label.clone()).collect()
-    }
-
-    /// Where each offer came from, drawn beside it.
-    pub fn details(&self) -> Vec<String> {
-        self.offers.iter().map(Offer::detail).collect()
+    /// Which offer is highlighted.
+    pub fn sel(&self) -> usize {
+        self.menu.sel
     }
 
     /// Choose the offer at `i` — open its form, or run it if it has no params.
@@ -307,7 +307,7 @@ impl RowMenu {
         let Some(o) = self.offers.get(i) else {
             return Outcome::Consumed;
         };
-        self.sel = i;
+        self.menu.sel = i;
         if o.params.is_empty() {
             return Outcome::Run(Submission {
                 node: o.node.clone(),
@@ -329,7 +329,7 @@ impl RowMenu {
     /// typing into. Same rule, and the same reason, as the config editor's
     /// source dropdown sitting above its rail.
     pub fn handle(&mut self, k: &crossterm::event::KeyEvent) -> Outcome {
-        use crossterm::event::{KeyCode as K, KeyModifiers};
+        use crossterm::event::KeyModifiers;
         // A window chord is never this surface's. The editor learnt this the
         // hard way: arms that matched on the CODE alone swallowed every `Alt-`
         // shortcut the operator's mod key spells with a letter a form uses.
@@ -355,37 +355,17 @@ impl RowMenu {
             return self.form_key(k);
         }
 
-        match k.code {
-            // ONE level. Esc closes the menu; it does not also close whatever
-            // the pane was doing.
-            K::Esc => Outcome::Closed,
-            K::Up | K::Char('k') => {
-                self.step(-1);
-                Outcome::Consumed
-            }
-            K::Down | K::Char('j') => {
-                self.step(1);
-                Outcome::Consumed
-            }
-            K::Home => {
-                self.sel = 0;
-                Outcome::Consumed
-            }
-            K::End => {
-                self.sel = self.offers.len().saturating_sub(1);
-                Outcome::Consumed
-            }
-            K::Enter => self.choose(self.sel),
-            _ => Outcome::Consumed,
+        // ONE level. Esc closes the menu; it does not also close whatever the
+        // pane was doing.
+        match self.menu.handle(k.code) {
+            Picked::Cancelled => Outcome::Closed,
+            Picked::Moved => Outcome::Consumed,
+            Picked::Chosen(i) => self.choose(i),
+            // A key the LIST does not want is still swallowed: a menu is modal
+            // over its pane, and a stray letter must not reach the row cursor
+            // underneath it.
+            Picked::Ignored => Outcome::Consumed,
         }
-    }
-
-    fn step(&mut self, dir: i32) {
-        if self.offers.is_empty() {
-            return;
-        }
-        let n = self.offers.len() as i32;
-        self.sel = (self.sel as i32 + dir).rem_euclid(n) as usize;
     }
 
     /// One key, with the form open.
@@ -634,7 +614,7 @@ mod tests {
         let mut m = menu(serde_json::json!([{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]));
         let alt_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT);
         assert_eq!(m.handle(&alt_j), Outcome::Ignored);
-        assert_eq!(m.sel, 0, "and it did not also move the selection");
+        assert_eq!(m.sel(), 0, "and it did not also move the selection");
     }
 
     /// **A node's offers come first, and its id wins over a console-wide one.**
@@ -683,9 +663,9 @@ mod tests {
             serde_json::json!([{"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"}]),
         );
         m.handle(&key(KeyCode::Up));
-        assert_eq!(m.sel, 2, "up from the first reaches the last");
+        assert_eq!(m.sel(), 2, "up from the first reaches the last");
         m.handle(&key(KeyCode::Down));
-        assert_eq!(m.sel, 0);
+        assert_eq!(m.sel(), 0);
     }
 
     /// A declared default fills the field in, so the common case is one Enter.

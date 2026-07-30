@@ -162,6 +162,8 @@ pub(crate) struct Ctx<'a> {
     /// Which COLUMN each pane's cursor is on — what `dd` would delete.
     col: Option<&'a std::collections::BTreeMap<u64, usize>>,
     menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
+    /// The topic picker, and the pane it belongs to.
+    pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
     /// Whether the focused pane is really where the keyboard is. A cursor drawn
     /// in a pane an overlay has taken the keys from says the arrows will move
     /// it, and they will not.
@@ -181,6 +183,7 @@ impl<'a> Ctx<'a> {
             cursor: None,
             col: None,
             menu: None,
+            pick: None,
             menu_live: false,
         }
     }
@@ -191,11 +194,13 @@ impl<'a> Ctx<'a> {
         cursor: &'a std::collections::BTreeMap<u64, usize>,
         col: &'a std::collections::BTreeMap<u64, usize>,
         menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
+        pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
         live: bool,
     ) -> Ctx<'a> {
         self.cursor = Some(cursor);
         self.col = Some(col);
         self.menu = menu;
+        self.pick = pick;
         self.menu_live = live;
         self
     }
@@ -666,6 +671,13 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                 };
                 if !lines.is_empty() {
                     f.render_widget(Paragraph::new(lines), inner);
+                    // THE PICKER, over the list it is choosing from. Drawn
+                    // after, because it is what the operator is now driving.
+                    if let Some((_, m)) = cx.pick.filter(|(p, _)| p == id) {
+                        let w = m.width().min(inner.width);
+                        let h = m.height().min(inner.height);
+                        m.draw(f, &theme, Rect::new(inner.x, inner.y, w, h));
+                    }
                     return;
                 }
             }
@@ -782,14 +794,13 @@ fn render_row_menu(
     menu: &super::super::widget::rowmenu::RowMenu,
     live: bool,
 ) {
-    let labels = menu.labels();
-    let details = menu.details();
+    let list = &menu.menu;
     // Wide enough for the longest label and its source, and never more than
     // half the pane: a menu that covered the rows it was opened from would hide
     // the row the operator is acting on.
-    // What the list needs to show every option IN FULL, worked out by the
-    // component that draws it rather than guessed at here.
-    let widest = super::super::paint::ui::dropdown_width(&labels, &details);
+    // What the list needs to show every option IN FULL, worked out by the list
+    // itself rather than guessed at here.
+    let widest = list.width();
     // Through the shared clamp: `Ord::clamp` panics when the bounds cross, and
     // a pane narrower than the floor makes them cross.
     let w = crate::clamped(widest, 12, body.width.saturating_sub(2).max(12)).min(body.width);
@@ -798,7 +809,7 @@ fn render_row_menu(
     // BELOW the row, or ABOVE it when there is not room below — a menu opened
     // on the last visible row must not be drawn off the bottom of the pane.
     // `want` counts the frame's two rows, because that is what has to fit.
-    let want = labels.len() as u16 + 2;
+    let want = list.height();
     let below = (body.y + body.height).saturating_sub(row_y + 1);
     let (y, h) = if below >= want.min(5) {
         (row_y + 1, want.min(below))
@@ -808,15 +819,7 @@ fn render_row_menu(
         (row_y.saturating_sub(h), h)
     };
     if h >= 3 {
-        super::super::paint::ui::dropdown(
-            f,
-            theme,
-            Rect::new(x, y, w, h),
-            &labels,
-            &details,
-            menu.sel,
-            menu.top,
-        );
+        list.draw(f, theme, Rect::new(x, y, w, h));
     }
 
     // THE FORM, centred in the pane. Centred rather than hung off the row: it

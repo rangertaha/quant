@@ -442,7 +442,7 @@ pub struct App {
     /// config editor and the source dropdown nested inside it, whose "am I
     /// open" answers are one field apart rather than one variant apart.
     /// `App::row_menu` holds two the same way: the row-action menu and the
-    /// parameter form nested inside it. That one nests rather than sits beside,
+    /// parameter form nested inside it, and `App::topic_pick` is a third. That one nests rather than sits beside,
     /// which is deliberate — the form belongs to the menu that opened it, so
     /// there is exactly one answer to "which row is being acted on". Each of
     /// these is an owner whose "is it open" question is answered by a
@@ -520,6 +520,13 @@ pub struct App {
     /// distinction is the one `console-plugins.md` draws: a widget owns bare
     /// keys, and only `$mod` chords are the console's.
     col_pending: Option<char>,
+    /// Which feed an unbound table pane should draw, being chosen.
+    ///
+    /// The pane it belongs to, and the list. With several feeds running a pane
+    /// can only be told to set `topic`, and before this there was no way to do
+    /// that from the keyboard at all — the pane was a dead end that named its
+    /// own fix and offered no way to apply it.
+    topic_pick: Option<(u64, super::super::paint::ui::Menu)>,
     /// Where a chosen action is delivered — the running nodes' stdin.
     ///
     /// A handle, not the manager: the console owns the manager only inside
@@ -580,6 +587,8 @@ enum Owner {
     Picker,
     /// A row-action menu, dropped on a table pane's cursor row.
     RowMenu,
+    /// The topic picker: which feed an unbound table pane should draw.
+    TopicPick,
     /// Its parameter form, ABOVE the menu: a list behind a form must not take
     /// the arrows, or the operator moves a selection under a form they thought
     /// they were typing into.
@@ -811,7 +820,7 @@ impl Owner {
     /// below it, and the config editor's dropdown ranked under three overlays it
     /// was painted over. Nothing reached two of those at once, so they were
     /// latent — which is what the two shipped freezes are the reachable end of.
-    const ALL: [Owner; 9] = [
+    const ALL: [Owner; 10] = [
         Owner::Help,
         Owner::Rename,
         Owner::Palette,
@@ -823,6 +832,7 @@ impl Owner {
         // one level at a time — form, then menu, then back to the row cursor.
         Owner::RowForm,
         Owner::RowMenu,
+        Owner::TopicPick,
         // ABOVE the form: while a list is dropped down it takes the arrows.
         // `Owner::ALL` is the precedence order `input_owner` walks, so putting
         // `Form` first here would silently make the form answer for its own
@@ -849,7 +859,7 @@ impl Owner {
             // The MENU is navigated; its FORM is typed into, and says so — a
             // form that captures every letter while the bar shows the window
             // mode is the surface class this table exists to make impossible.
-            Owner::RowMenu => None,
+            Owner::RowMenu | Owner::TopicPick => None,
             Owner::RowForm => Some("ACTION"),
             // Nobody is typing; the bar shows the editing mode instead.
             Owner::None => None,
@@ -867,8 +877,8 @@ impl Owner {
             // over the editor. In place, not a centred float: you configure the
             // thing you are looking at.
             Owner::Form | Owner::Dropdown => Layer::InPlace,
-            // Both hang off the row they were opened on, inside the pane.
-            Owner::RowMenu | Owner::RowForm => Layer::InPlace,
+            // All three are drawn inside the pane they belong to.
+            Owner::RowMenu | Owner::RowForm | Owner::TopicPick => Layer::InPlace,
             Owner::Rename | Owner::None => Layer::InPlace,
         }
     }
@@ -982,6 +992,7 @@ impl App {
             col_undo: std::collections::BTreeMap::new(),
             yanked_col: None,
             col_pending: None,
+            topic_pick: None,
             node_inboxes: super::super::super::node::manager::Inboxes::new(),
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
@@ -1521,6 +1532,7 @@ impl App {
             // the operator is not looking at.
             Owner::RowForm => self.row_menu_here().is_some_and(|m| m.form.is_some()) && !pending,
             Owner::RowMenu => self.row_menu_here().is_some() && !pending,
+            Owner::TopicPick => self.topic_pick_here().is_some() && !pending,
             Owner::Dropdown => self.focused_config().is_some_and(|c| c.picker.open) && !pending,
             Owner::Form => self.focused_config().is_some() && !pending,
             Owner::None => false,
@@ -1626,6 +1638,7 @@ impl App {
         // placed editor would be a window-manager shortcut instead.
         self.reconcile_configs();
         self.reconcile_row_menu();
+        self.reconcile_topic_pick();
         match self.input_owner() {
             // THE FOCUSED TABLE PANE. Bare keys only, and only when the pane
             // actually draws a feed — `j` over a `health` pane is still the
@@ -1635,6 +1648,34 @@ impl App {
             // the keyboard RESTS, so anything that opened over it answers
             // first. `Owner::None` covers it because a pane owns no overlay.
             Owner::None if self.table_key(&k) => {
+                self.dirty = true;
+                return;
+            }
+
+            // THE TOPIC PICKER — which feed this pane draws.
+            Owner::TopicPick => {
+                use super::super::paint::ui::Picked;
+                let Some((pane, menu)) = self.topic_pick.as_mut() else {
+                    return;
+                };
+                let pane = *pane;
+                match menu.handle(k.code) {
+                    Picked::Cancelled => self.topic_pick = None,
+                    Picked::Moved => {}
+                    Picked::Chosen(i) => {
+                        let name = menu.options.get(i).cloned();
+                        self.topic_pick = None;
+                        if let Some(t) = name {
+                            // Through the single write path, so the binding
+                            // survives a restart like any other pane config.
+                            self.set_leaf_config(pane, &serde_json::json!({ "topic": t }));
+                            self.say(format!("showing {t}"), Severity::Ok);
+                        }
+                    }
+                    // Modal over its pane: a stray letter must not reach the
+                    // pane underneath.
+                    Picked::Ignored => {}
+                }
                 self.dirty = true;
                 return;
             }
@@ -2376,6 +2417,49 @@ impl App {
         }
     }
 
+    /// The topic picker, but only if it belongs to the FOCUSED pane.
+    fn topic_pick_here(&self) -> Option<&super::super::paint::ui::Menu> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.topic_pick
+            .as_ref()
+            .filter(|(p, _)| *p == id)
+            .map(|(_, m)| m)
+    }
+
+    /// Offer the running feeds to an unbound table pane.
+    ///
+    /// Only when there is a real choice to make: one feed binds itself and a
+    /// bound pane has already chosen. Returns whether it opened.
+    fn open_topic_pick(&mut self, pane: u64) -> bool {
+        use super::super::widget::feed;
+        let (_, config) = self.pane_config(pane);
+        let names: Vec<String> = {
+            let Ok(bus) = self.bus.lock() else {
+                return false;
+            };
+            match feed::bind(&bus, &config) {
+                feed::Bound::Ambiguous(names) => names,
+                _ => return false,
+            }
+        };
+        self.topic_pick = Some((pane, super::super::paint::ui::Menu::new(names, Vec::new())));
+        true
+    }
+
+    /// Drop a picker whose pane is no longer focused, for the reason
+    /// `reconcile_row_menu` gives: open, owns-input and drawn must agree.
+    fn reconcile_topic_pick(&mut self) {
+        let focused = self.focused_pane().map(Tile::id);
+        if self
+            .topic_pick
+            .as_ref()
+            .is_some_and(|(p, _)| Some(*p) != focused)
+        {
+            self.topic_pick = None;
+            self.dirty = true;
+        }
+    }
+
     /// Drop a row menu whose pane is no longer the focused one.
     ///
     /// **Open, owns-input and drawn must agree.** `row_menu_here` already
@@ -2827,6 +2911,11 @@ impl App {
         // The HEADER is row zero of what is drawn and is not selectable, so the
         // cursor indexes the data rows and the renderer adds one.
         let Some((_, cols, rows)) = self.focused_feed() else {
+            // UNBOUND, with several feeds running: `Enter` offers them. The
+            // pane already names its own fix; this is what applies it.
+            if k.code == crossterm::event::KeyCode::Enter {
+                return self.open_topic_pick(pane);
+            }
             return false;
         };
         let n = rows.len().saturating_sub(1);
@@ -5289,6 +5378,7 @@ impl App {
         // will move it, in a pane an overlay has taken the keys from, is a lie
         // the operator acts on.
         self.reconcile_row_menu();
+        self.reconcile_topic_pick();
         let rows_live = matches!(
             self.input_owner(),
             Owner::None | Owner::RowMenu | Owner::RowForm
@@ -5312,6 +5402,7 @@ impl App {
             &self.pane_cursor,
             &self.pane_col,
             self.row_menu.as_ref(),
+            self.topic_pick.as_ref(),
             rows_live,
         );
         // The tiling layer first, then the floating one ON TOP of it. Drawing
@@ -9871,6 +9962,7 @@ mod tests {
                 // that opened it, so there is one place a menu can be and no way
                 // for the two to disagree about which row is being acted on.
                 Owner::RowMenu | Owner::RowForm => Some(("RowMenu", "App::row_menu")),
+                Owner::TopicPick => Some(("TopicPick", "App::topic_pick")),
                 Owner::None => None,
             })
             .collect();
@@ -9924,6 +10016,9 @@ mod tests {
                 // The menu is a list of the offers for the row, drawn over the
                 // pane; the fixture below gives it one called `probe`.
                 Owner::RowMenu => Some("probe"),
+                // The picker lists the running feeds; the fixture starts two,
+                // so their topic names are what proves it is up.
+                Owner::TopicPick => Some("a.m"),
                 // The form is a titled modal in the middle of the pane, and its
                 // own footer names the keys that leave it.
                 Owner::RowForm => Some("esc cancel"),
@@ -10141,6 +10236,88 @@ mod tests {
             Owner::Form,
             "and it takes keys, which is the half a default-drawn pane never had"
         );
+    }
+
+    /// **With several feeds, `Enter` on an unbound pane picks one.**
+    ///
+    /// The pane already named its own fix — "set `topic` to one of these" — and
+    /// had no way to apply it: a dead end that told the operator what to do and
+    /// offered no means of doing it. `Enter` now offers the running feeds, and
+    /// choosing one binds the pane through the same write path every other
+    /// config edit takes, so it survives a restart.
+    #[test]
+    fn enter_on_an_unbound_pane_offers_the_running_feeds_and_binds_one() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        for node in ["alpha", "beta"] {
+            let schema: Schema = serde_json::from_value(serde_json::json!({
+                "measurement": "m",
+                "tags": [{"id": "k"}],
+                "fields": [{"id": "v", "type": "integer"}],
+            }))
+            .expect("a well-formed schema");
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare(node, schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"k": node}, "fields": {"v": 1}, "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish(node, p).expect("landed");
+        }
+
+        // Two feeds and no instruction: the pane says so and draws no rows.
+        let f = frame(&mut app, 120, 20);
+        assert!(f.contains("several feeds"), "{f}");
+        let pane = app.focused_pane().map(Tile::id).expect("a pane");
+
+        app.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(
+            app.input_owner(),
+            Owner::TopicPick,
+            "the picker has the keys"
+        );
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            f.contains("alpha.m") && f.contains("beta.m"),
+            "the picker lists every running feed:\n{f}"
+        );
+
+        // Choose the SECOND, so the test cannot pass on a picker that always
+        // takes the first.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.topic_pick.is_none(), "choosing closes the picker");
+        assert_eq!(
+            app.pane_config(pane)
+                .1
+                .get("topic")
+                .and_then(|v| v.as_str()),
+            Some("beta.m"),
+            "the binding was written to the pane's own config"
+        );
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            !f.contains("several feeds"),
+            "the pane is still asking after being told:\n{f}"
+        );
+        assert!(
+            f.contains("beta"),
+            "and draws the feed it was bound to:\n{f}"
+        );
+
+        // Esc cancels without binding.
+        let mut app2 = app;
+        app2.set_leaf_config(pane, &serde_json::json!({ "topic": "" }));
+        app2.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(app2.input_owner(), Owner::TopicPick);
+        app2.handle_key(key(KeyCode::Esc, false));
+        assert!(app2.topic_pick.is_none(), "esc closed it");
     }
 
     /// **TWO table panes on one feed keep their own cursor, columns and menu.**
@@ -11026,6 +11203,7 @@ mod tests {
             Owner::RowMenu | Owner::RowForm => {
                 open_row_menu_fixture(app, owner == Owner::RowForm);
             }
+            Owner::TopicPick => open_topic_pick_fixture(app),
             // Nobody owns it — nothing to set up.
             Owner::None => {}
         }
@@ -12227,8 +12405,41 @@ mod tests {
             Owner::RowMenu | Owner::RowForm => {
                 open_row_menu_fixture(app, owner == Owner::RowForm);
             }
+            Owner::TopicPick => open_topic_pick_fixture(app),
             _ => {}
         }
+    }
+
+    /// A table pane with TWO feeds on the bus and the picker open.
+    ///
+    /// Two, because one binds itself and the picker only exists for the case
+    /// where the console will not guess.
+    fn open_topic_pick_fixture(app: &mut App) {
+        use crate::node::schema::Schema;
+        for node in ["a", "b"] {
+            let schema: Schema = serde_json::from_value(serde_json::json!({
+                "measurement": "m",
+                "tags": [{"id": "k"}],
+                "fields": [{"id": "v", "type": "integer"}],
+            }))
+            .expect("a well-formed schema");
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare(node, schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"k": "1"}, "fields": {"v": 1}, "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish(node, p).expect("landed");
+        }
+        app.tree
+            .add_widget(None, super::super::tile::WidgetSpec::new("table"));
+        let _ = frame(app, 120, 24);
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            app.topic_pick.is_some(),
+            "the fixture did not open a picker"
+        );
     }
 
     /// Put a table pane on screen with an action menu open on its first row.

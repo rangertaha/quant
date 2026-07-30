@@ -1149,6 +1149,123 @@ pub fn dropdown(
     hits
 }
 
+/// What a key did to a [`Menu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picked {
+    /// Not the menu's key; the caller's own bindings resume.
+    Ignored,
+    /// The highlight moved.
+    Moved,
+    /// `Enter` on this index.
+    Chosen(usize),
+    /// `Esc`.
+    Cancelled,
+}
+
+/// **A dropped list with a selection** — the state half of [`dropdown`].
+///
+/// `dropdown` draws a list; this is what remembers which row is highlighted,
+/// how far it has scrolled, and what a keystroke means. The console had three
+/// of these — the config editor's source picker, a row's action menu, and the
+/// topic picker — and the first two each re-implemented "which row is
+/// highlighted, how do I move, what does Enter mean". This owns only that, so
+/// it works for any list of strings.
+///
+/// The width comes from [`dropdown_width`], so a caller that asks the menu how
+/// wide it wants to be cannot disagree with what the renderer needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Menu {
+    pub options: Vec<String>,
+    /// What each option IS, drawn right-aligned beside it. May be empty.
+    pub details: Vec<String>,
+    pub sel: usize,
+    pub top: usize,
+}
+
+impl Menu {
+    pub fn new(options: Vec<String>, details: Vec<String>) -> Menu {
+        Menu {
+            options,
+            details,
+            sel: 0,
+            top: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.options.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.options.is_empty()
+    }
+
+    /// What is highlighted.
+    pub fn value(&self) -> Option<&str> {
+        self.options.get(self.sel).map(String::as_str)
+    }
+
+    /// Move the highlight, WRAPPING, so a long list is reachable from either
+    /// end without holding a key down.
+    pub fn step(&mut self, dir: i32) {
+        if self.options.is_empty() {
+            return;
+        }
+        let n = self.options.len() as i32;
+        self.sel = (self.sel as i32 + dir).rem_euclid(n) as usize;
+    }
+
+    /// One key. `j`/`k` as well as the arrows, because every other list in this
+    /// console answers both.
+    pub fn handle(&mut self, code: crossterm::event::KeyCode) -> Picked {
+        use crossterm::event::KeyCode as K;
+        match code {
+            K::Esc => Picked::Cancelled,
+            K::Up | K::Char('k') => {
+                self.step(-1);
+                Picked::Moved
+            }
+            K::Down | K::Char('j') => {
+                self.step(1);
+                Picked::Moved
+            }
+            K::Home => {
+                self.sel = 0;
+                Picked::Moved
+            }
+            K::End => {
+                self.sel = self.options.len().saturating_sub(1);
+                Picked::Moved
+            }
+            K::Enter => Picked::Chosen(self.sel),
+            _ => Picked::Ignored,
+        }
+    }
+
+    /// How wide the box must be to show every option in full.
+    pub fn width(&self) -> u16 {
+        dropdown_width(&self.options, &self.details)
+    }
+
+    /// How tall, including the frame.
+    pub fn height(&self) -> u16 {
+        self.options.len() as u16 + 2
+    }
+
+    /// Draw it into `area`, returning a hit box per drawn row.
+    pub fn draw(&self, f: &mut Frame, theme: &Theme, area: Rect) -> Vec<(u16, u16, u16, usize)> {
+        dropdown(
+            f,
+            theme,
+            area,
+            &self.options,
+            &self.details,
+            self.sel,
+            self.top,
+        )
+    }
+}
+
 #[cfg(test)]
 mod dropdown_tests {
     use super::*;
