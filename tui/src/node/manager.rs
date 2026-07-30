@@ -41,7 +41,7 @@
 //! [`Status`].
 
 use std::collections::VecDeque;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -483,7 +483,7 @@ fn supervise(
             std::thread::Builder::new()
                 .name(format!("node:{name}:err"))
                 .spawn(move || {
-                    for line in std::io::BufReader::new(e).lines().map_while(Result::ok) {
+                    for line in capped_lines(std::io::BufReader::new(e)) {
                         with(&status, |s| s.say(super::truncate(line.trim_end(), 200)));
                     }
                 })
@@ -572,6 +572,73 @@ fn supervise(
 ///
 /// The decode rules are [`wire::classify`]'s, so this and `quantui validate`
 /// cannot drift about what a line means.
+/// The longest line a node may send, in bytes.
+///
+/// A line is one JSONL envelope — a manifest or a point — and a megabyte is far
+/// past anything either needs. [`BufRead::lines`] has no cap at all: a node
+/// that writes without ever sending a newline (a binary file opened by mistake,
+/// a `yes`-style loop, a wedged serialiser) grows one `String` until the
+/// console is killed by the OOM reaper, which the operator sees as a terminal
+/// that froze and then vanished.
+const MAX_LINE: usize = 1 << 20;
+
+/// [`BufRead::lines`] WITH A CAP, and without dying on invalid UTF-8.
+///
+/// An over-long line is truncated at [`MAX_LINE`] and the rest discarded up to
+/// the next newline, so the stream RESYNCHRONISES on the following line instead
+/// of the reader giving up on the node. The truncated line is still handed on:
+/// it will fail to parse, be counted as noise, and say so on the node's status,
+/// which is a better answer than silence.
+///
+/// Invalid UTF-8 is replaced rather than fatal. `lines()` yields `Err` for it,
+/// and the caller's `let Ok(line) = line else { return }` made one stray byte
+/// end the reader for the life of that incarnation with nothing said.
+fn capped_lines(mut r: impl std::io::BufRead) -> impl Iterator<Item = String> {
+    std::iter::from_fn(move || {
+        let mut out: Vec<u8> = Vec::new();
+        let mut over = false;
+        loop {
+            let (used, done) = {
+                let available = match r.fill_buf() {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                };
+                if available.is_empty() {
+                    // EOF. A last line without a newline is still a line.
+                    if out.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
+                match available.iter().position(|&b| b == b'\n') {
+                    Some(i) => {
+                        if !over {
+                            out.extend_from_slice(&available[..i]);
+                        }
+                        (i + 1, true)
+                    }
+                    None => {
+                        if !over {
+                            out.extend_from_slice(available);
+                        }
+                        (available.len(), false)
+                    }
+                }
+            };
+            r.consume(used);
+            if out.len() > MAX_LINE {
+                out.truncate(MAX_LINE);
+                over = true;
+            }
+            if done {
+                break;
+            }
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    })
+}
+
 fn read_stream(
     node: &str,
     out: std::process::ChildStdout,
@@ -585,11 +652,10 @@ fn read_stream(
     // and the topic could have been reshaped by a re-send between two lines.
     let mut declared: Option<Schema> = None;
 
-    for line in std::io::BufReader::new(out).lines() {
+    for line in capped_lines(std::io::BufReader::new(out)) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(line) = line else { return };
         let env = match inbox.read(&line) {
             Line::Event(e) => e,
             // A blank line is not noise; every stream has them.
@@ -782,6 +848,37 @@ mod tests {
             enabled: true,
             params: toml::Table::new(),
         }
+    }
+
+    /// **A LINE IS BOUNDED, and the stream resynchronises after a long one.**
+    ///
+    /// `BufRead::lines` has no cap: a node writing without ever sending a
+    /// newline grows one `String` until the console is OOM-killed. And invalid
+    /// UTF-8 used to END the reader — `lines()` yields `Err` and the loop
+    /// returned — so one stray byte silenced a node for the life of that
+    /// incarnation with nothing said.
+    #[test]
+    fn a_line_is_capped_and_the_next_one_still_arrives() {
+        let mut huge = vec![b'x'; MAX_LINE * 2];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"after\n");
+        huge.extend_from_slice(&[0xff, 0xfe]);
+        huge.extend_from_slice(b" bad utf8\n");
+        let lines: Vec<String> = capped_lines(std::io::Cursor::new(huge)).collect();
+        assert_eq!(lines.len(), 3, "three lines: {:?}", lines.len());
+        assert_eq!(lines[0].len(), MAX_LINE, "the long one is cut at the cap");
+        assert_eq!(
+            lines[1], "after",
+            "and the reader RESYNCHRONISED on the next newline"
+        );
+        assert!(
+            lines[2].ends_with(" bad utf8"),
+            "invalid utf8 is replaced, not fatal: {:?}",
+            lines[2]
+        );
+        // A last line with no newline is still a line.
+        let tail: Vec<String> = capped_lines(std::io::Cursor::new(b"one\ntwo".to_vec())).collect();
+        assert_eq!(tail, vec!["one".to_string(), "two".to_string()]);
     }
 
     /// **ONE PROCESS PER NAME.** A second start is refused, not aliased.
