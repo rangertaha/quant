@@ -169,8 +169,6 @@ pub(crate) struct Ctx<'a> {
     /// eight times a frame, and two of them could draw different instants of the
     /// same feed — a total that did not match the rows above it.
     feed: Option<&'a crate::node::bus::Bus>,
-    /// Which COLUMN each pane's cursor is on — what `dd` would delete.
-    col: Option<&'a std::collections::BTreeMap<u64, usize>>,
     menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
     /// The topic picker, and the pane it belongs to.
     pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
@@ -196,7 +194,6 @@ impl<'a> Ctx<'a> {
             selected: None,
             tabs: None,
             feed: None,
-            col: None,
             menu: None,
             pick: None,
             menu_live: false,
@@ -208,7 +205,6 @@ impl<'a> Ctx<'a> {
     /// Draw row cursors from `cursor`, and `menu` if one is open.
     pub(crate) fn rows_of(
         mut self,
-        col: &'a std::collections::BTreeMap<u64, usize>,
         menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
         pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
         entered: Option<u64>,
@@ -218,7 +214,6 @@ impl<'a> Ctx<'a> {
         >,
         live: bool,
     ) -> Ctx<'a> {
-        self.col = Some(col);
         self.menu = menu;
         self.pick = pick;
         self.entered = entered;

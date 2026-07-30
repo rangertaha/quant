@@ -490,8 +490,6 @@ pub struct App {
     /// would be a menu the operator cannot see driving a pane they are not
     /// looking at — the defect the config editor's single-slot state had.
     row_menu: Option<super::super::widget::rowmenu::RowMenu>,
-    /// Which COLUMN each pane's cursor is on — what `dd` deletes and `yy` yanks.
-    pane_col: std::collections::BTreeMap<u64, usize>,
     /// Previous column orders, newest last, so `u` can walk back.
     ///
     /// Per pane and bounded: two table panes are two arrangements, and an undo
@@ -1080,7 +1078,6 @@ impl App {
             },
             bus: std::sync::Arc::new(std::sync::Mutex::new(super::super::super::node::Bus::new())),
             row_menu: None,
-            pane_col: std::collections::BTreeMap::new(),
             col_undo: std::collections::BTreeMap::new(),
             grids: std::collections::BTreeMap::new(),
             yanked_col: None,
@@ -2690,7 +2687,7 @@ impl App {
     ///
     /// **A map keyed by pane id must be pruned with the panes.** Ids come from
     /// a monotonic counter and are never reused, so every closed pane left an
-    /// entry in `pane_scroll`, `pane_col`, `col_undo` and `grids` that
+    /// entry in `pane_scroll`, `col_undo` and `grids` that
     /// nothing would ever look at again and nothing would ever remove. In a
     /// process this codebase says runs for weeks, opening and closing panes is
     /// ordinary work, and `col_undo` leaks up to `COL_UNDO_CAP` column orders
@@ -2705,7 +2702,6 @@ impl App {
         let live = self.all_panes();
         let keep = |id: &u64| live.contains(id);
         self.pane_scroll.retain(|id, _| keep(id));
-        self.pane_col.retain(|id, _| keep(id));
         self.col_undo.retain(|id, _| keep(id));
         self.grids.retain(|id, _| keep(id));
     }
@@ -3781,7 +3777,9 @@ impl App {
                 let mut now = cols.clone();
                 let gone = now.remove(at);
                 self.set_columns(pane, cols, now);
-                self.pane_col.insert(pane, at.min(n - 2));
+                // The mark follows: after `dd` it sits on the column that
+                // slid into the gap.
+                self.grid_for(pane).set_col(at.min(n - 2));
                 self.say(format!("deleted {gone} — u to undo"), Severity::Ok);
             }
             ColumnOp::Yank => {
@@ -3816,7 +3814,8 @@ impl App {
                 }
                 now.insert(to, col.clone());
                 self.set_columns(pane, cols, now);
-                self.pane_col.insert(pane, to);
+                // The mark travels WITH the column that just moved.
+                self.grid_for(pane).set_col(to);
                 self.say(format!("moved {col}"), Severity::Ok);
             }
             ColumnOp::Undo => match self.col_undo.get_mut(&pane).and_then(Vec::pop) {
@@ -3826,7 +3825,7 @@ impl App {
                     // instead of walking back.
                     let len = was.len();
                     self.set_leaf_config(pane, &serde_json::json!({ "columns": was }));
-                    self.pane_col.insert(pane, at.min(len.saturating_sub(1)));
+                    self.grid_for(pane).set_col(at.min(len.saturating_sub(1)));
                     self.say("undone", Severity::Ok);
                 }
                 None => self.say("nothing to undo", Severity::Warn),
@@ -6158,7 +6157,6 @@ impl App {
         // marker that says the arrows will move it, in a pane an overlay has
         // taken the keys from, is a lie the operator acts on.
         cx = cx.rows_of(
-            &self.pane_col,
             self.row_menu.as_ref(),
             self.topic_pick.as_ref(),
             entered_pane,
@@ -12436,7 +12434,7 @@ mod tests {
     ///
     /// Pane ids come from a monotonic counter and are never reused, so a map
     /// keyed by one grows forever unless something removes the dead entries.
-    /// `configs` had that rule; `pane_scroll`, `pane_col`, `col_undo` and
+    /// `configs` had that rule; `pane_scroll`, `col_undo` and
     /// `grids` were added afterwards and did not — which is the shape of the
     /// mistake rather than any one of them being careless. In a process this
     /// codebase says runs for weeks, opening and closing panes is ordinary
@@ -12479,7 +12477,7 @@ mod tests {
             let pane = app.focused_pane().map(Tile::id).expect("the new pane");
             app.handle_key(key(KeyCode::Char('i'), false));
             app.handle_key(key(KeyCode::Char('j'), false)); // grids
-            app.handle_key(key(KeyCode::Char('l'), false)); // pane_col
+            app.handle_key(key(KeyCode::Char('l'), false)); // the column mark
             app.handle_key(key(KeyCode::Char('d'), false));
             app.handle_key(key(KeyCode::Char('d'), false)); // col_undo
             app.pane_scroll.insert(pane, 3); // pane_scroll
@@ -12494,7 +12492,6 @@ mod tests {
                 app.pane_scroll.keys().copied().collect::<Vec<_>>(),
             ),
             ("grids", app.grids.keys().copied().collect()),
-            ("pane_col", app.pane_col.keys().copied().collect()),
             ("col_undo", app.col_undo.keys().copied().collect()),
             ("configs", app.configs.keys().copied().collect()),
         ] {
@@ -14605,6 +14602,74 @@ mod tests {
     ///
     /// `with_form` chooses an offer that declares a param, so the form opens
     /// too — the two owners differ only by that.
+    /// **The column mark follows the COLUMN, not the index it was at.**
+    ///
+    /// `yy`/`p` MOVES a column, and the mark has to travel with it — that is
+    /// the whole feedback the operator has that the paste landed where they
+    /// meant. Left behind, the mark sits on whichever column has slid into that
+    /// index, and the next `dd` deletes THAT one.
+    #[test]
+    fn a_pasted_column_keeps_the_mark_on_it() {
+        use crate::node::schema::Schema;
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [
+                {"id": "px", "type": "decimal"},
+                {"id": "venue", "type": "text"},
+            ],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"symbol": "AAA"},
+                    "fields": {"px": "1", "venue": "X"},
+                    "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish("gen", p).expect("landed");
+        }
+        let _ = frame(&mut app, 120, 20);
+        let pane = app.leaf_hits.first().map(|h| h.id).expect("the table pane");
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('l'), false)); // mark `px`
+        let marked = |app: &App| {
+            let (columns, _) = app.grid_input(pane).expect("a table");
+            app.grids
+                .get(&pane)
+                .expect("the pane's grid")
+                .1
+                .selected_column(&columns)
+        };
+        assert_eq!(marked(&app).as_deref(), Some("px"));
+
+        // Move it to the end. `p` pastes AFTER the cursor, and the cursor is on
+        // `px` itself, so it lands past `venue`.
+        app.handle_key(key(KeyCode::Char('y'), false));
+        app.handle_key(key(KeyCode::Char('y'), false));
+        app.handle_key(key(KeyCode::Char('p'), false));
+        let (_, cfg) = app.pane_config(pane);
+        let order = {
+            let bus = app.bus.lock().expect("the bus");
+            let t = bus.topic("gen.market").expect("declared");
+            crate::console::widget::feed::columns(t, &cfg)
+        };
+        assert_eq!(order, vec!["symbol", "venue", "px"], "the column moved");
+        assert_eq!(
+            marked(&app).as_deref(),
+            Some("px"),
+            "and the mark went with it"
+        );
+    }
+
     /// **A menu opened on a SCROLLED pane is drawn on the pane.**
     ///
     /// It was anchored on the cursor's index in the filtered list while the

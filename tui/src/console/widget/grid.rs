@@ -1120,6 +1120,19 @@ impl Grid {
         self.after_move(columns, rows);
     }
 
+    /// Put the COLUMN cursor at `i` — after an edit that moved the columns
+    /// around under it.
+    ///
+    /// A delete, a paste or an undo rearranges the column set, and the mark has
+    /// to end up on the column the operator can see the result on: after `dd`
+    /// the one that slid into the gap, after `p` the one that just moved. The
+    /// host knows which index that is, because it is the host that did the
+    /// rearranging.
+    pub fn set_col(&mut self, i: usize) {
+        self.col = i;
+        self.highlight = Highlight::Col;
+    }
+
     /// Which column the cursor is on, by KEY, or `None` if there are none.
     ///
     /// The key rather than the index, because every caller outside this type
