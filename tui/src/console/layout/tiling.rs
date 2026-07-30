@@ -2821,6 +2821,42 @@ impl App {
         }
     }
 
+    /// A node's declared params, and the answers stored for it.
+    ///
+    /// The manifest comes from the BUS — it is what the running node said about
+    /// itself — and the answers from the database, which is where the generated
+    /// form writes them. A node that is registered but not running has no
+    /// manifest yet, and an empty list is the honest answer: the console cannot
+    /// know what it takes until it says so.
+    fn node_settings(
+        &self,
+        config: &serde_json::Value,
+    ) -> (
+        Vec<crate::node::schema::ParamSpec>,
+        serde_json::Map<String, serde_json::Value>,
+    ) {
+        let Some(node) = super::super::widget::feed::node_of(config) else {
+            return (Vec::new(), Default::default());
+        };
+        let params = self
+            .bus
+            .lock()
+            .ok()
+            .and_then(|b| {
+                let prefix = format!("{node}.");
+                b.topics()
+                    .find(|(t, _)| t.starts_with(&prefix))
+                    .map(|(_, t)| t.schema.params.clone())
+            })
+            .unwrap_or_default();
+        let values = super::super::widget::store::Store::open(&crate::client::paths::config_dir())
+            .ok()
+            .and_then(|s| s.node_config(&node).ok().flatten())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        (params, values)
+    }
+
     /// Is the focused editor still on its opening question?
     ///
     /// One answer, read by the key path and the draw path, so what the keys
@@ -3618,7 +3654,14 @@ impl App {
             return;
         };
         let (_, config) = self.pane_config(id);
-        let n = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id)).len();
+        // PARAMS rows are the node's declared settings, not grid rules, so the
+        // count comes from the manifest. Without this the cursor had nothing to
+        // move over and `j` silently scrolled the body instead.
+        let n = if c.tab == super::super::widget::config::Tab::Params {
+            self.node_settings(&config).0.len()
+        } else {
+            super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id)).len()
+        };
         let Some(c) = self.configs.get_mut(&pane) else {
             return;
         };
@@ -6042,6 +6085,10 @@ impl App {
                 }
             }
             let (title, config) = self.pane_config(target);
+            // WHAT THE NODE DECLARES, and what has been answered — the two
+            // halves the PARAMS tab renders. Both come from outside the pane:
+            // the manifest from the bus, the answers from the database.
+            let (node_params, node_values) = self.node_settings(&config);
             let actions = self.pane_actions(target);
             // Its OWN cursor, not the focused editor's: every editor marks a row
             // of the list it is actually showing, or the marker sits on a record
@@ -6058,6 +6105,9 @@ impl App {
             let view = super::super::widget::config::View {
                 title: &title,
                 node: node.as_deref(),
+                params: &node_params,
+                values: &node_values,
+                param_row: self.configs.get(&pane).map_or(0, |c| c.row),
                 pick_node: super::super::widget::kind::takes_a_feed(&title) && node.is_none(),
                 nodes: self
                     .configs
@@ -11297,6 +11347,65 @@ mod tests {
             Some(40),
             "a frame that could not draw threw the operator's position away"
         );
+    }
+
+    /// **The PARAMS tab is generated from the node's manifest.**
+    ///
+    /// Not a hand-written form: a node declares what it can be asked for, and
+    /// this draws that list. A console with a form per node would need editing
+    /// every time a node changed, which is the thing self-describing plugins
+    /// exist to stop.
+    ///
+    /// The VALUE column says where each value came from — a stored answer and a
+    /// declared default look identical otherwise and behave differently:
+    /// clearing an answer restores the default, clearing a default does nothing.
+    #[test]
+    fn the_params_tab_is_built_from_what_the_node_declares() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+            "params": [
+                { "id": "rate", "type": "integer", "default": 20 },
+                { "id": "slug", "type": "text" },
+            ],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema).expect("declared");
+        }
+        let _ = frame(&mut app, 140, 24);
+        let subject = app.focused_pane().map(Tile::id).expect("a pane");
+        app.set_leaf_config(subject, &serde_json::json!({ "node": "gen" }));
+        app.do_action("config", None);
+
+        // `P` is the rail's mnemonic for it.
+        app.handle_key(key(KeyCode::Char('P'), false));
+        let f = frame(&mut app, 140, 24);
+        assert!(f.contains("PARAMS"), "the tab is not on the rail:\n{f}");
+        assert!(
+            f.contains("rate") && f.contains("slug"),
+            "the manifest's params are not listed:\n{f}"
+        );
+        assert!(
+            f.contains("20") && f.contains("default"),
+            "a declared default is not shown as one:\n{f}"
+        );
+
+        // `j` moves the cursor over the DECLARED rows — they are not grid
+        // rules, so the count comes from the manifest and not from a rule list.
+        let before = app.configs.values().next().map(|c| c.row);
+        app.handle_key(key(KeyCode::Char('j'), false));
+        let after = app.configs.values().next().map(|c| c.row);
+        assert_ne!(before, after, "`j` did not move over the declared params");
     }
 
     /// **A config pane with no node asks that first, and nothing else.**

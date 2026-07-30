@@ -62,6 +62,13 @@ use super::super::paint::ui;
 pub enum Tab {
     #[default]
     Source,
+    /// **The node's own settings, generated from its manifest.**
+    ///
+    /// Not a hand-written form: a node declares what it can be asked for as a
+    /// list of `ParamSpec`, and this tab is that list rendered. A console with a
+    /// form per node would need editing every time a node changed, which is the
+    /// thing self-describing plugins exist to stop.
+    Params,
     Filters,
     Alerts,
     /// What `Enter` offers on this grid's rows — see [`super::action`].
@@ -78,8 +85,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Source,
+        Tab::Params,
         Tab::Filters,
         Tab::Alerts,
         Tab::Actions,
@@ -95,6 +103,7 @@ impl Tab {
     pub fn as_str(self) -> &'static str {
         match self {
             Tab::Source => "SOURCE",
+            Tab::Params => "PARAMS",
             Tab::Filters => "FILTERS",
             Tab::Alerts => "ALERTS",
             Tab::Actions => "ACTIONS",
@@ -106,6 +115,9 @@ impl Tab {
     pub fn key(self) -> char {
         match self {
             Tab::Source => 'S',
+            // `P` for params — `S` is SOURCE's and the rail lights whichever
+            // letter this is, so the two cannot both claim it.
+            Tab::Params => 'P',
             Tab::Filters => 'F',
             Tab::Alerts => 'A',
             // Not `A` — ALERTS has it. The rail lights whichever letter this
@@ -501,6 +513,12 @@ pub struct View<'a> {
     pub title: &'a str,
     /// Which node this pane is configuring, once one has been chosen.
     pub node: Option<&'a str>,
+    /// What the chosen node declares it can be asked for.
+    pub params: &'a [crate::node::schema::ParamSpec],
+    /// The answers already stored for it, from the database.
+    pub values: &'a serde_json::Map<String, Value>,
+    /// Which param row the cursor is on, for the PARAMS tab.
+    pub param_row: usize,
     /// Ask which node, before anything else.
     ///
     /// True only for a pane that CAN draw a feed and has not been pointed at
@@ -732,6 +750,11 @@ pub fn render(
     let mut response_rect = None;
     let mut query_rect = None;
     let body_top = match tab {
+        // **GENERATED FROM THE MANIFEST**, not written here. A node declares
+        // what it can be asked for and this draws that list; a console with a
+        // hand-written form per node would need editing every time a node
+        // changed, which is the thing self-describing plugins exist to stop.
+        Tab::Params => render_params(f, theme, v, body),
         Tab::Source => {
             let (top, rule, rtop, rrect, qrect) = render_source(f, theme, v, body);
             query_rect = qrect;
@@ -870,6 +893,66 @@ fn render_picker_list(
         picker.sel,
         picker.top,
     )
+}
+
+/// The node's own settings, one row per declared param.
+///
+/// The VALUE column shows what the node is actually running with: the stored
+/// answer where there is one, and the manifest's declared default where there
+/// is not, marked so the two can be told apart. A form that showed a blank for
+/// a defaulted param would invite an operator to fill it in and change nothing,
+/// or to clear it and change something without meaning to.
+///
+/// A node that declares no params says so rather than drawing an empty box —
+/// "this node has no settings" and "the form failed to draw" look identical
+/// otherwise.
+fn render_params(f: &mut Frame, theme: &Theme, v: &View, body: Rect) -> usize {
+    if v.params.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " this node declares no settings",
+                theme.muted(),
+            ))),
+            body,
+        );
+        return 0;
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, p) in v.params.iter().enumerate() {
+        let marked = v.side == Some(Side::Body) && i == v.param_row;
+        let label = p.label.as_deref().unwrap_or(&p.id);
+        let stored = v.values.get(&p.id);
+        let shown = stored
+            .or(p.default.as_ref())
+            .map(|x| match x {
+                Value::String(t) => t.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        // WHERE the value came from. A default and an answer look the same on
+        // screen otherwise, and they behave differently: clearing an answer
+        // restores the default, clearing a default does nothing.
+        let origin = if stored.is_some() {
+            "set"
+        } else if p.default.is_some() {
+            "default"
+        } else {
+            "unset"
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if marked { " \u{25b8} " } else { "   " }, theme.focus()),
+            Span::styled(
+                super::super::paint::text::pad(label, 16, false),
+                if marked { theme.focus() } else { theme.title() },
+            ),
+            Span::styled(
+                super::super::paint::text::pad(&shown, 24, false),
+                Style::default().fg(theme.text),
+            ),
+            Span::styled(format!("  {origin}"), theme.muted()),
+        ]));
+    }
+    render_scrolled(f, theme, body, lines, v.scroll, Some(v.param_row))
 }
 
 /// The empty state: pick a node, and everything else follows from it.
@@ -1675,7 +1758,7 @@ pub const KEYMAP: KeyTable = &[
     // Every mnemonic, including `C` for ACTIONS, which this list used to
     // omit — the only way to reach that tab by key, missing from the one
     // place that documents the keys.
-    ("S F A C M", "jump straight to a tab"),
+    ("S P F A C M", "jump straight to a tab"),
     ("← →", "move between the menu and the body"),
     ("↑ ↓", "move within whichever has the keyboard"),
     ("j k", "move the cursor in the body, from either side"),
@@ -1713,6 +1796,11 @@ pub fn tab_keys(tab: Tab) -> KeyTable {
         // carries the key, which a button cannot say.
         Tab::Source => &[("Enter", "data source"), ("j k", "move")],
         Tab::Filters | Tab::Alerts => &[("j k", "move"), ("d", "delete")],
+        // Every key here is answered by the generated form, not by this file.
+        // `j k` only. Editing a param is not built yet, and a status row that
+        // named `Enter` would be advertising a key nothing answers — the exact
+        // thing this table and its two class tests exist to prevent.
+        Tab::Params => &[("j k", "move")],
         Tab::Actions => &[("Space", "switch on/off"), ("j k", "move"), ("d", "delete")],
         // The tab that IS the key list has no keys of its own to name.
         Tab::Keymap => &[],
@@ -1841,7 +1929,10 @@ pub fn rows(
             .chain((0..count("highlights")).map(|i| (S::Highlight, i)))
             .collect(),
         Tab::Actions => (0..actions.len()).map(|i| (S::Action, i)).collect(),
-        Tab::Source | Tab::Keymap => Vec::new(),
+        // PARAMS rows are not grid rules — they are the node's own settings,
+        // and the row cursor there indexes the manifest rather than a rule
+        // list. `View::param_row` is that cursor.
+        Tab::Source | Tab::Keymap | Tab::Params => Vec::new(),
     }
 }
 
@@ -2208,8 +2299,12 @@ mod tests {
         let picker = Picker::default();
         term.draw(|f| {
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",
@@ -2265,8 +2360,12 @@ mod tests {
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2306,8 +2405,12 @@ mod tests {
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2349,8 +2452,12 @@ mod tests {
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2673,8 +2780,12 @@ mod tests {
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -3016,8 +3127,12 @@ mod tests {
         let theme = Theme::dark();
         term.draw(|f| {
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -3255,8 +3370,12 @@ mod tests {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",
@@ -3468,8 +3587,12 @@ mod tests {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(74, 18)).unwrap();
         term.draw(|f| {
             let empty_menu = crate::console::paint::ui::Menu::default();
+            let empty_values = serde_json::Map::new();
             let v = View {
                 node: Some("gen"),
+                params: &[],
+                values: &empty_values,
+                param_row: 0,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",
