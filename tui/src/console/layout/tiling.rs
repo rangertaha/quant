@@ -579,6 +579,17 @@ const CMDLINE: Chord = Chord {
     alt: false,
 };
 
+/// **The modifiers a widget never claims.**
+///
+/// `$mod` is the window manager's at every level, and that reservation is
+/// exactly what lets a widget in a pane claim every BARE key there is: the pane
+/// it is drawn in can still be zoomed, closed or split out from under it. The
+/// guard in `handle_key_inner` reads this to decide whether a key an owner did
+/// not use may run on to the keymap.
+const WINDOW_LEADER: crossterm::event::KeyModifiers = crossterm::event::KeyModifiers::ALT
+    .union(crossterm::event::KeyModifiers::CONTROL)
+    .union(crossterm::event::KeyModifiers::SUPER);
+
 /// **The opening hint, rendered from the keymap rather than written out.**
 ///
 /// It named `Ctrl-w n add` for as long as the window leader has been single Alt
@@ -1996,6 +2007,28 @@ impl App {
             }
             // Nobody is typing. Everything below is a shortcut.
             Owner::None => {}
+        }
+        // A BARE KEY BELONGS TO WHOEVER OWNS THE KEYBOARD. Decided once, here,
+        // rather than by every arm above remembering to `return`.
+        //
+        // The arms that reach this line are the widgets IN a pane: they claim
+        // bare keys only and let `$mod` chords past, so their own pane can
+        // still be zoomed, closed or split. Two of them leaked a bare key —
+        // `Owner::Dropdown` had no `return` at all, and `Owner::RowMenu` falls
+        // through on `Ignored` — so bare `j`, the natural "next item", ran on
+        // to the keymap and moved the FOCUS to the pane below while the list
+        // stayed open on the pane the operator had left, holding a keyboard it
+        // could no longer be given. `:` opened the command line over it.
+        //
+        // Guarding here is what makes "no shortcut fires out of what somebody
+        // is typing" structural: an arm added later cannot forget it, and an
+        // arm that wants a key STILL just returns. Esc is included on purpose —
+        // an in-pane widget dismisses itself (`form_key`, `RowMenu::handle`),
+        // and an Esc that stepped out of the widget UNDER an open list would
+        // leave the list drawn with nothing owning it.
+        if self.input_owner() != Owner::None && !k.modifiers.intersects(WINDOW_LEADER) {
+            self.dirty = true;
+            return;
         }
         // The rail's mnemonics: the highlighted letter jumps straight to its
         // tab, in EITHER case — pressing the lit character is the whole point of
@@ -8436,6 +8469,27 @@ mod tests {
             assert_eq!(app.leaf_hits.len(), panes, "{owner:?}: no split");
             assert!(!app.quit, "{owner:?}: nothing quit");
 
+            // THE BARE MOTION KEYS, which is where this rule actually leaked.
+            // `E`/`A`/`H` are not bound at `pane` level, so an owner could let
+            // every one of them through and still pass — and two did: bare `j`
+            // in an open dropdown moved the FOCUS to the pane below while the
+            // list stayed on the pane the operator had left. A leak here is
+            // invisible on screen and undismissable, so it is asserted on the
+            // focused pane rather than on anything drawn.
+            app.pending.reset();
+            let focused = app.focused_pane().map(Tile::id);
+            for c in ['j', 'k', 'h', 'l'] {
+                app.handle_key(key(KeyCode::Char(c), false));
+                // After EACH key, not after all four: `h` then `l` walk to the
+                // pane alongside and back, and a probe that only looked at the
+                // end would read that round trip as nothing having happened.
+                assert_eq!(
+                    app.focused_pane().map(Tile::id),
+                    focused,
+                    "{owner:?}: bare `{c}` reached the window manager"
+                );
+            }
+
             // The MODIFIED probe, from a clean pending: `alt-f` zooms. One
             // bool that flips, where a split leaves the leaf COUNT unchanged
             // and so cannot tell a swallowed key from a key that did nothing.
@@ -8484,6 +8538,29 @@ mod tests {
         assert_eq!(app.input_owner(), Owner::None);
         app.handle_key(alt(KeyCode::Char('f')));
         assert!(app.fullscreen, "with nobody typing, `alt-f` zooms");
+
+        // And the bare-motion probe above BITES: with nobody owning the
+        // keyboard, `l` moves the focus. Without this the loop would pass just
+        // as well against a console where `l` did nothing at all — which is
+        // exactly the shape that let the dropdown leak go unnoticed.
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("health"), Tile::leaf("health")],
+            )
+            .named("w")],
+        ));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 80, 20);
+        assert_eq!(app.input_owner(), Owner::None);
+        let focused = app.focused_pane().map(Tile::id);
+        app.handle_key(key(KeyCode::Char('l'), false));
+        assert_ne!(
+            app.focused_pane().map(Tile::id),
+            focused,
+            "with nobody typing, bare `l` moves the focus"
+        );
     }
 
     // REMOVED WITH THE CONFIG EDITOR: `the_config_body_shows_the_row_the_
