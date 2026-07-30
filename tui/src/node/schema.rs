@@ -214,6 +214,54 @@ pub enum View {
     Text,
 }
 
+impl View {
+    /// The one spelling of a view's name.
+    ///
+    /// On the type rather than beside each caller: the validator prints these,
+    /// the config UI offers them, and a pane's config stores one. Three copies
+    /// of a seven-arm match is how `bars` becomes `bar` in one of them.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            View::Grid => "grid",
+            View::Json => "json",
+            View::Sparkline => "sparkline",
+            View::Bars => "bars",
+            View::Gauge => "gauge",
+            View::Heatmap => "heatmap",
+            View::Text => "text",
+        }
+    }
+
+    /// A stored name back to a view, or `None` if nothing answers to it.
+    ///
+    /// `None` rather than a fallback to `Grid`: a pane whose config names a
+    /// view this build does not know has not asked for a grid, and silently
+    /// giving it one is how a layout file quietly loses what it said.
+    pub fn parse(name: &str) -> Option<View> {
+        [
+            View::Grid,
+            View::Json,
+            View::Sparkline,
+            View::Bars,
+            View::Gauge,
+            View::Heatmap,
+            View::Text,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == name)
+    }
+
+    /// Can the console actually DRAW this yet?
+    ///
+    /// Only the grid, today. Said out loud because a dropdown that offers six
+    /// visualizations and draws one is the "control that lies" this codebase
+    /// keeps repairing — the picker shows what a node supports AND marks what
+    /// the console cannot yet do with it, which are different facts.
+    pub fn is_drawn(self) -> bool {
+        matches!(self, View::Grid)
+    }
+}
+
 /// Why a point was refused.
 ///
 /// Refused and REPORTED, never silently mixed into a column. A field that is an

@@ -21,6 +21,7 @@ use super::super::paint::row::{Align, Cell, Row, Tone};
 use super::grid::{Column, GridCell, GridRow};
 use crate::node::bus::{Bus, Topic};
 use crate::node::point::FieldValue;
+use crate::node::schema::View;
 
 /// Which topic a pane is bound to, and why.
 ///
@@ -231,6 +232,46 @@ pub fn enter_hint() -> String {
     "i to select · esc to leave".to_string()
 }
 
+/// Which visualization a pane is set to, and whether the node supports it.
+///
+/// **The offered set is DERIVED from the manifest**, not a fixed menu:
+/// `Schema::views` gives a gauge only for a single numeric field, a heatmap
+/// only with two tags and a number. A picker listing `line` for a feed of text
+/// would be offering something the data cannot be.
+///
+/// A pane with no `view` gets the grid, which every node supports. A pane naming
+/// one this build does not know, or one the node does not support, is REPORTED
+/// rather than silently corrected — a layout that said `heatmap` and got a table
+/// with no explanation is a console editing the operator's file behind their
+/// back.
+pub fn view_of(config: &serde_json::Value, topic: &Topic) -> Result<View, String> {
+    let Some(name) = config
+        .get("view")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(View::Grid);
+    };
+    let Some(v) = View::parse(name) else {
+        return Err(format!("no such view: {name}"));
+    };
+    if !topic.schema.views().contains(&v) {
+        return Err(format!(
+            "{} cannot be drawn as {name} — it declares {}",
+            topic.schema.measurement,
+            topic
+                .schema
+                .views()
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(v)
+}
+
 /// Is this column a tag (part of the row's identity) or a field?
 fn is_tag(topic: &Topic, id: &str) -> bool {
     topic.schema.tags.iter().any(|t| t.id == id)
@@ -403,6 +444,70 @@ pub fn rows(topic: &Topic, cols: &[String]) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
+
+    /// **The views on offer are DERIVED from the manifest.**
+    ///
+    /// A picker of `table/bar/line` fixed in advance would offer a gauge for a
+    /// feed with six numeric fields and a heatmap for one with no tags.
+    /// `Schema::views` already answers this from the declared shape; the config
+    /// UI offers exactly that, and a pane set to something the node cannot be
+    /// drawn as is TOLD, not silently given a table.
+    #[test]
+    fn a_pane_may_only_choose_a_view_its_node_supports() {
+        let b = bus_with(&[("A", serde_json::json!({"px": "1.5"}))]);
+        let t = b.topic("gen.market").expect("declared");
+
+        // No `view` at all is the grid, which every node supports.
+        assert_eq!(view_of(&serde_json::json!({}), t), Ok(View::Grid));
+        assert_eq!(
+            view_of(&serde_json::json!({ "view": "grid" }), t),
+            Ok(View::Grid)
+        );
+
+        // `market` has THREE numeric fields and ONE tag, so it declares bars
+        // and a sparkline, but NOT a gauge (which wants exactly one number to
+        // show) and NOT a heatmap (which wants two tags to lay out).
+        let declared = t.schema.views();
+        assert!(declared.contains(&View::Bars), "{declared:?}");
+        assert!(!declared.contains(&View::Gauge), "{declared:?}");
+        assert!(!declared.contains(&View::Heatmap), "{declared:?}");
+        assert_eq!(
+            view_of(&serde_json::json!({ "view": "bars" }), t),
+            Ok(View::Bars)
+        );
+
+        let refused = view_of(&serde_json::json!({ "view": "heatmap" }), t);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|m| m.contains("cannot be drawn")),
+            "a view the data cannot be was accepted: {refused:?}"
+        );
+        // And a name no build knows is refused by NAME rather than falling back
+        // to a grid, which would lose what the layout file said.
+        let unknown = view_of(&serde_json::json!({ "view": "line" }), t);
+        assert!(
+            unknown.as_ref().is_err_and(|m| m.contains("no such view")),
+            "{unknown:?}"
+        );
+    }
+
+    /// Only the grid is drawn today, and the type says so rather than each
+    /// caller guessing.
+    #[test]
+    fn only_the_grid_is_drawn_so_far() {
+        assert!(View::Grid.is_drawn());
+        for v in [
+            View::Bars,
+            View::Sparkline,
+            View::Gauge,
+            View::Heatmap,
+            View::Json,
+            View::Text,
+        ] {
+            assert!(!v.is_drawn(), "{} claims to be drawn", v.as_str());
+        }
+    }
     use super::super::super::paint::row::Align;
     use super::*;
     use crate::node::schema::Schema;

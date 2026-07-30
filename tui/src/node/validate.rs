@@ -485,7 +485,7 @@ pub fn render(r: &Report) -> String {
         }
     }
     if let Some(s) = &r.schema {
-        let views: Vec<&str> = s.views().iter().map(view_name).collect();
+        let views: Vec<&str> = s.views().iter().map(|v| v.as_str()).collect();
         out.push_str(&format!(
             "\n{} — {} tag(s), {} field(s), {} param(s), {} action(s)\n",
             s.measurement,
@@ -508,19 +508,6 @@ pub fn render(r: &Report) -> String {
     out.push('\n');
     out.push_str(if r.ok() { "OK\n" } else { "FAILED\n" });
     out
-}
-
-fn view_name(v: &super::schema::View) -> &'static str {
-    use super::schema::View as V;
-    match v {
-        V::Grid => "grid",
-        V::Json => "json",
-        V::Sparkline => "sparkline",
-        V::Bars => "bars",
-        V::Gauge => "gauge",
-        V::Heatmap => "heatmap",
-        V::Text => "text",
-    }
 }
 
 #[cfg(test)]

@@ -567,6 +567,33 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         let bound = feed::bind(bus, &config);
         match bound.topic().and_then(|t| bus.topic(t).map(|top| (t, top))) {
             Some((name, topic)) => {
+                // WHICH VISUALIZATION. Only the grid is drawn today; the rest
+                // are what the node's manifest says its data COULD be shown as,
+                // and a pane set to one of them says so rather than quietly
+                // drawing a table instead.
+                match feed::view_of(&config, topic) {
+                    Ok(v) if !v.is_drawn() => {
+                        f.render_widget(
+                            Paragraph::new(Line::styled(
+                                format!("{} — {} is not drawn yet", widget.kind, v.as_str()),
+                                theme.muted(),
+                            )),
+                            inner,
+                        );
+                        return;
+                    }
+                    Err(why) => {
+                        f.render_widget(
+                            Paragraph::new(Line::styled(
+                                format!("{} — {why}", widget.kind),
+                                theme.muted(),
+                            )),
+                            inner,
+                        );
+                        return;
+                    }
+                    Ok(_) => {}
+                }
                 let cols = feed::columns(topic, &config);
                 // **THROUGH THE GRID.** It owns the cursor, the filters, the
                 // highlights, the alerts, the search and the column window —
