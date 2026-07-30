@@ -520,6 +520,15 @@ pub struct App {
     /// distinction is the one `console-plugins.md` draws: a widget owns bare
     /// keys, and only `$mod` chords are the console's.
     col_pending: Option<char>,
+    /// The pane the operator has stepped INTO with `i`, if any.
+    ///
+    /// **This is what makes PANE a resting level.** Below it the levels belong
+    /// to the widget and bare keys are its own; above it they are the console's,
+    /// so `h` means "focus left" until an operator says otherwise. Holding the
+    /// pane id rather than a bool is what lets moving the focus leave the widget
+    /// on its own — a console still driving a grid the operator has navigated
+    /// away from is the defect this shape prevents.
+    entered: Option<u64>,
     /// Which feed an unbound table pane should draw, being chosen.
     ///
     /// The pane it belongs to, and the list. With several feeds running a pane
@@ -1037,6 +1046,7 @@ impl App {
             col_undo: std::collections::BTreeMap::new(),
             yanked_col: None,
             col_pending: None,
+            entered: None,
             topic_pick: None,
             node_inboxes: super::super::super::node::manager::Inboxes::new(),
             tab_hits: Vec::new(),
@@ -1528,11 +1538,75 @@ impl App {
         if self.mode != "normal" {
             return self.mode.clone();
         }
+        // INSIDE a widget, its keys are its own — `notes.md` rule 2: bare key =
+        // whoever owns this level. Checked before the selection because
+        // stepping into a pane is a deliberate act and a stale container
+        // selection must not outrank it.
+        if self.inside().is_some() {
+            return "widget".to_string();
+        }
         if self.selected.is_some() {
             "container".to_string()
         } else {
             "pane".to_string()
         }
+    }
+
+    /// Step INTO the focused pane's widget.
+    ///
+    /// Refused, with a reason, when there is nothing in there to drive. A pane
+    /// showing a placeholder has no levels of its own, and `i` silently doing
+    /// nothing would be indistinguishable from `i` being unbound.
+    fn enter_widget(&mut self) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let (kind, _) = self.pane_config(pane);
+        if !super::super::widget::kind::takes_a_feed(&kind) {
+            self.say(format!("{kind} has no levels to enter"), Severity::Info);
+            return;
+        }
+        match self.focused_feed() {
+            Some((topic, ..)) => {
+                self.entered = Some(pane);
+                // Named, because `i` changes what every bare key does and the
+                // only other sign of it is the breadcrumb.
+                self.say(format!("in {topic} — esc to leave"), Severity::Ok);
+            }
+            None => self.say("nothing to enter — this pane has no feed", Severity::Info),
+        }
+        self.dirty = true;
+    }
+
+    /// Step OUT of a widget, back to the resting level.
+    fn leave_widget(&mut self) {
+        self.entered = None;
+        self.col_pending = None;
+        self.dirty = true;
+    }
+
+    /// Drop an `entered` that names a pane no longer focused.
+    ///
+    /// Same reason `reconcile_row_menu` exists: a level the console is resolving
+    /// keys in must not outlive the pane it belongs to, or bare `h` keeps
+    /// driving a grid the operator navigated away from.
+    fn reconcile_entered(&mut self) {
+        let focused = self.focused_pane().map(Tile::id);
+        if self.entered.is_some() && self.entered != focused {
+            self.entered = None;
+            self.col_pending = None;
+            self.dirty = true;
+        }
+    }
+
+    /// The pane the operator is inside, if it is still the focused one.
+    ///
+    /// The same per-pane rule the row menu follows: state that names a pane is
+    /// only in force while that pane has the keyboard, so navigating away
+    /// cannot leave the console driving a widget nobody is looking at.
+    fn inside(&self) -> Option<u64> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.entered.filter(|e| *e == id)
     }
 
     /// Decide who owns the keyboard. The ORDER of this function is the console's
@@ -1684,15 +1758,27 @@ impl App {
         self.reconcile_configs();
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
+        self.reconcile_entered();
         match self.input_owner() {
-            // THE FOCUSED TABLE PANE. Bare keys only, and only when the pane
-            // actually draws a feed — `j` over a `health` pane is still the
-            // window layer's.
+            // INSIDE A WIDGET. Bare keys are the widget's — but only once the
+            // operator has stepped in with `i`.
+            //
+            // That gate is the whole of `notes.md`'s design. Without it a
+            // focused table swallowed `h`/`j`/`k`/`l` and the PANE bindings that
+            // declare them as "focus left/down/up/right" never fired: the
+            // keymap said one thing and the console did another, which is worse
+            // than either behaviour on its own.
             //
             // Below every overlay in `Owner::ALL` on purpose: a pane is where
             // the keyboard RESTS, so anything that opened over it answers
             // first. `Owner::None` covers it because a pane owns no overlay.
-            Owner::None if self.table_key(&k) => {
+            Owner::None if self.inside().is_some() && self.table_key(&k) => {
+                self.dirty = true;
+                return;
+            }
+            // At PANE: the one key a feed-drawing pane answers before it is
+            // entered — see `pane_key`.
+            Owner::None if self.inside().is_none() && self.pane_key(&k) => {
                 self.dirty = true;
                 return;
             }
@@ -1924,6 +2010,21 @@ impl App {
             self.mode = "normal".into();
             return;
         }
+        // Esc INSIDE a widget steps out to PANE — one level, which is the rule
+        // `notes.md` gives `Esc` everywhere: it has a knowable end. Checked
+        // before the container rule because the widget is the deeper level and
+        // a single press must not skip past it.
+        //
+        // Here rather than in the keymap because `Esc` is reserved:
+        // `Binding::parse` refuses it outright, so every Esc rule lives in code.
+        if self.mode == "normal"
+            && self.inside().is_some()
+            && k.code == crossterm::event::KeyCode::Esc
+            && !self.pending.is_active()
+        {
+            self.leave_widget();
+            return;
+        }
         // Esc at CONTAINER level drops the selection — the same "go outward"
         // rule one step further in, and the only way back to PANE. Here rather
         // than in the keymap because `Esc` is reserved: `Binding::parse` refuses
@@ -2072,8 +2173,10 @@ impl App {
     /// of the nested ones, which is exactly the question `o` and `i` are
     /// answering.
     ///
-    /// Widget levels will extend this to the right when widgets are live, from
-    /// what the widget reports — the console will not name them.
+    /// **Widget levels extend it to the right**, from what the widget reports —
+    /// the console does not name them. A table contributes its row cursor, so
+    /// an operator who has stepped in can see that they are one `Esc` from the
+    /// resting level rather than counting presses.
     fn focused_context(&self) -> String {
         let layer = self.focused_layer();
         let path = layer.focus_path();
@@ -2104,6 +2207,17 @@ impl App {
         }
         if parts.is_empty() {
             parts.push(Self::crumb(node));
+        }
+        // The WIDGET-OWNED tail, only while the operator is inside one. It is
+        // what makes the path say how many `Esc` presses are left: at PANE the
+        // path ends at the leaf, and one step deeper it does not.
+        if let Some(pane) = self.inside() {
+            if let Some((_, _, rows)) = self.focused_feed() {
+                let n = rows.len().saturating_sub(1);
+                if n > 0 {
+                    parts.push(format!("row {}/{n}", self.cursor_of(pane, n) + 1));
+                }
+            }
         }
         parts.join(" › ")
     }
@@ -2951,7 +3065,37 @@ impl App {
         Some((name, cols.clone(), feed::rows(topic, &cols)))
     }
 
-    /// One bare key at a focused table pane. `true` if it took it.
+    /// One bare key at PANE level, for a pane that draws feeds. `true` if taken.
+    ///
+    /// **Binding a feed is a PANE concern, not a widget one.** An operator
+    /// cannot step into a pane that has no feed — there are no levels in there
+    /// to enter — so the key that attaches one has to work from the resting
+    /// level, which is where the pane's own message tells them to press it.
+    ///
+    /// Everything else a table answers is behind `i`. This is the one exception
+    /// and it exists because of that ordering, not in spite of it.
+    fn pane_key(&mut self, k: &KeyEvent) -> bool {
+        use crossterm::event::KeyCode as K;
+        use crossterm::event::KeyModifiers as M;
+        if k.modifiers.intersects(M::ALT | M::CONTROL | M::SUPER) || k.code != K::Enter {
+            return false;
+        }
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return false;
+        };
+        let (kind, _) = self.pane_config(pane);
+        if !super::super::widget::kind::takes_a_feed(&kind) {
+            return false;
+        }
+        // Only when it is NOT already drawing one: a bound pane's `Enter`
+        // belongs to the widget, reached with `i`.
+        if self.focused_feed().is_some() {
+            return false;
+        }
+        self.open_topic_pick(pane)
+    }
+
+    /// One bare key INSIDE a table widget. `true` if it took it.
     ///
     /// **Bare keys only.** Every window chord carries the operator's mod key, so
     /// a pane may claim the unmodified letters and the operator can still always
@@ -2969,11 +3113,6 @@ impl App {
         // The HEADER is row zero of what is drawn and is not selectable, so the
         // cursor indexes the data rows and the renderer adds one.
         let Some((_, cols, rows)) = self.focused_feed() else {
-            // UNBOUND, with several feeds running: `Enter` offers them. The
-            // pane already names its own fix; this is what applies it.
-            if k.code == crossterm::event::KeyCode::Enter {
-                return self.open_topic_pick(pane);
-            }
             return false;
         };
         let n = rows.len().saturating_sub(1);
@@ -5205,15 +5344,11 @@ impl App {
             "level-out" => self.focus_parent(),
             "level-in" => match self.selected {
                 Some(_) => self.focus_child(),
-                // Below PANE the levels belong to the WIDGET, and no widget is
-                // live yet — the data layer that fed them was deleted. Said
-                // plainly rather than silently doing nothing, because "i does
+                // Below PANE the levels belong to the WIDGET. A pane that draws
+                // rows has some; one that does not says so, because "i does
                 // nothing" and "there is nothing to enter" are different facts
                 // and only one of them is a bug.
-                None => self.say(
-                    "no widget to enter — panes have no data layer yet",
-                    Severity::Info,
-                ),
+                None => self.enter_widget(),
             },
             // Esc at CONTAINER drops the selection entirely rather than
             // stepping down one: `i` is the step down, and an Esc that took
@@ -5437,6 +5572,7 @@ impl App {
         // the operator acts on.
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
+        self.reconcile_entered();
         let rows_live = matches!(
             self.input_owner(),
             Owner::None | Owner::RowMenu | Owner::RowForm
@@ -5525,6 +5661,21 @@ impl App {
                 );
             }
         }
+
+        // **RELEASE THE BUS**, the moment the walk that needed it is done.
+        //
+        // Everything after this — the config panes, the overlays, the status
+        // bar — must be able to ask the bus a question of its own.
+        // `focused_context` does exactly that, to put the widget level on the
+        // breadcrumb, and a `std::sync::Mutex` is NOT reentrant: holding the
+        // guard across it deadlocked the render thread against ITSELF, which in
+        // a test looks like a hang with no output and in the console looks like
+        // a frozen terminal.
+        //
+        // Dropping it here is also right on its own terms: a reader thread is
+        // blocked for exactly as long as this guard lives, and it has no
+        // business being held across work that never reads a point.
+        drop(feed);
 
         // --- the which-key drawer, growing upward off the status bar ---------
         // It is up when the spacebar asked for it, and also whenever a key
@@ -10429,8 +10580,10 @@ mod tests {
         assert_eq!(panes.len(), 2, "two table panes");
         let (a, b) = (panes[0], panes[1]);
 
-        // Focus the FIRST and move its row cursor down twice.
+        // Focus the FIRST, step INTO its widget, and move its row cursor down
+        // twice. `i` because bare keys belong to the pane until then.
         app.focused_layer_mut().focus_leaf(a);
+        app.handle_key(key(KeyCode::Char('i'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
         assert_eq!(app.pane_cursor.get(&a).copied(), Some(2));
@@ -10471,6 +10624,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.row_menu.as_ref().is_some_and(|m| m.pane == a));
         app.focused_layer_mut().focus_leaf(b);
+        app.entered = None;
         let _ = frame(&mut app, 140, 20);
         assert!(
             app.row_menu.is_none(),
@@ -11123,13 +11277,227 @@ mod tests {
         assert!(app.selected.is_none(), "Esc unselected");
         assert_eq!(app.level(), "pane", "and we are back where we rest");
 
-        // `i` at PANE would enter the widget. There is no data layer, so it
-        // says so rather than doing nothing silently.
+        // `i` at PANE enters the WIDGET — when the pane has one. A `health`
+        // pane draws its own rows and has no levels of its own, and it says so
+        // rather than doing nothing silently: "`i` does nothing" and "there is
+        // nothing to enter" are different facts and only one is a bug.
         app.handle_key(key(KeyCode::Char('i'), false));
         assert!(
-            app.status().0.contains("no widget to enter"),
+            app.status().0.contains("no levels to enter"),
             "`i` reports why it cannot descend: {}",
             app.status().0
+        );
+        assert_eq!(app.level(), "pane", "and it stayed at rest");
+    }
+
+    /// **A frame drawn from INSIDE a widget must not deadlock the console.**
+    ///
+    /// `render` takes the bus lock once for the whole walk, and the status bar
+    /// it draws afterwards asks the bus again — `focused_context` reads the row
+    /// count to put the widget level on the breadcrumb. A `std::sync::Mutex` is
+    /// not reentrant, so holding the guard across that hung the render thread
+    /// against ITSELF: no output, no panic, no timeout. In a suite it looks like
+    /// a hang; in the console it is a frozen terminal.
+    ///
+    /// A real hazard, not a hypothetical — it shipped the moment the breadcrumb
+    /// grew its widget tail, and the whole suite stopped finishing. This draws a
+    /// frame in exactly that state.
+    #[test]
+    fn drawing_while_inside_a_widget_does_not_deadlock() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"k": "a"}, "fields": {"v": 1}, "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish("gen", p).expect("landed");
+        }
+        let _ = frame(&mut app, 120, 20);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        assert_eq!(app.level(), "widget", "the fixture is inside");
+
+        // The frame that used to hang. Reaching the assertion IS the result.
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            f.contains("row 1/1"),
+            "the breadcrumb's widget level is not on screen:\n{f}"
+        );
+        // And the bus is free afterwards, not left locked by the frame.
+        assert!(
+            app.bus.try_lock().is_ok(),
+            "the render kept the bus lock after it was done with it"
+        );
+    }
+
+    /// **The breadcrumb grows a widget-owned tail once you step in.**
+    ///
+    /// That tail is what makes the path answer "how many `Esc` presses are
+    /// left". At PANE it ends at the leaf; one level deeper it does not, and
+    /// the row cursor is the widget's own contribution — the console does not
+    /// invent it.
+    #[test]
+    fn the_breadcrumb_gains_a_widget_level_when_you_enter_one() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for k in ["a", "b", "c"] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": k}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+        let _ = frame(&mut app, 140, 20);
+
+        let at_rest = app.focused_context();
+        assert!(
+            !at_rest.contains("row "),
+            "the path names a widget level while resting at PANE: {at_rest}"
+        );
+
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        let inside = app.focused_context();
+        assert!(
+            inside.contains("row 2/3"),
+            "the path does not say where the cursor is: {inside}"
+        );
+        assert!(
+            inside.starts_with(&at_rest),
+            "the tail replaced the path instead of extending it: {inside}"
+        );
+
+        app.handle_key(key(KeyCode::Esc, false));
+        assert_eq!(
+            app.focused_context(),
+            at_rest,
+            "leaving the widget did not take its level off the path"
+        );
+    }
+
+    /// **`i` enters a table's widget; inside it, bare keys are the widget's.**
+    ///
+    /// The one real behavioural change `notes.md` names — PANE as a resting
+    /// level where the widget does NOT hold the keyboard. Before it, a focused
+    /// table swallowed `h`/`j`/`k`/`l` and the PANE bindings that declare them
+    /// as "focus left/down/up/right" never fired: the keymap said one thing and
+    /// the console did another.
+    #[test]
+    fn bare_keys_belong_to_the_pane_until_i_hands_them_to_the_widget() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("table"), Tile::leaf("table")],
+            )
+            .named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for k in ["a", "b", "c"] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": k}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+        let _ = frame(&mut app, 140, 20);
+        let panes: Vec<u64> = app.leaf_hits.iter().map(|h| h.id).collect();
+        let (a, b) = (panes[0], panes[1]);
+        app.focused_layer_mut().focus_leaf(a);
+
+        // AT PANE: `l` moves the FOCUS to the next pane, as the binding says.
+        assert_eq!(app.level(), "pane");
+        app.handle_key(key(KeyCode::Char('l'), false));
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(b),
+            "bare `l` at PANE must move the focus, which is what the keymap declares"
+        );
+        assert!(
+            app.pane_cursor.is_empty(),
+            "and must not have moved a row cursor instead"
+        );
+
+        // `i` steps IN. Now the same keys are the widget's.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        assert_eq!(app.level(), "widget", "`i` descended");
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(
+            app.pane_cursor.get(&b).copied(),
+            Some(1),
+            "inside, `j` moves the row cursor"
+        );
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(b),
+            "and does NOT move the focus"
+        );
+
+        // `Esc` steps back out, ONE level.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert_eq!(app.level(), "pane", "Esc left the widget");
+        app.handle_key(key(KeyCode::Char('h'), false));
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(a),
+            "and bare keys are the console's again"
+        );
+
+        // Moving the focus LEAVES the widget on its own: a console still
+        // driving a grid the operator navigated away from is the defect the
+        // per-pane shape prevents.
+        app.focused_layer_mut().focus_leaf(b);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        assert_eq!(app.level(), "widget");
+        app.handle_key(alt(KeyCode::Char('h')));
+        let _ = frame(&mut app, 140, 20);
+        assert_eq!(
+            app.level(),
+            "pane",
+            "$mod-h moved the focus and left the widget"
         );
     }
 
@@ -12832,7 +13200,11 @@ mod tests {
         app.tree
             .add_widget(None, super::super::tile::WidgetSpec::new("table"));
         let _ = frame(app, 120, 24);
-        // The FIRST Enter opens the menu on the row under the cursor.
+        // `i` first: the row menu is a WIDGET-level thing, and bare keys are
+        // the pane's until an operator steps in. That ordering is the design in
+        // `notes.md`, not an accident of this fixture.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        // Then Enter opens the menu on the row under the cursor.
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.row_menu.is_some(), "the fixture did not open a menu");
         if with_form {
