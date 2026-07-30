@@ -67,6 +67,8 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+from _wire import decode
+
 # --- the world -------------------------------------------------------------
 
 # ISO 4217, the active codes. Every currency on earth, which is the ask — and
@@ -668,47 +670,6 @@ def note(msg: str) -> None:
     """A human-readable line for the task log. stderr, never stdout — stdout is
     the data channel and a stray sentence in it corrupts a row."""
     print(msg, file=sys.stderr, flush=True)
-
-
-def decode(line: str) -> list[str]:
-    """One inbound line, as a command and its arguments.
-
-    TWO forms, on purpose. The console sends the JSON envelope of
-    `console-plugins.md` §3 — an object with an `id`, an `event` and its
-    `data` — because the id is what lets an error coming back be attached to
-    the action that caused it rather than left floating in a log. A human at a
-    pipe sends `rate 200`, because typing an envelope by hand to pause a feed
-    is a reason not to have a control channel at all:
-
-        printf 'pause\n' | python3 services/gen.py
-        {"id":"rate-1","event":"rate","data":{"params":{"rate":200}}}
-
-    Both reduce to the same `[command, *args]`, so `handle` below has one form
-    to answer and neither caller is second class.
-
-    A `config.set` is ANSWERED BY BEING IGNORED here: it is the stored
-    configuration, sent on start, and this feed takes its settings from its
-    argv. Falling through to `handle` would report the console's own startup
-    line as an unrecognised command on every run.
-    """
-    line = line.strip()
-    if not line:
-        return []
-    if not line.startswith("{"):
-        return line.split()
-    try:
-        env = json.loads(line)
-    except json.JSONDecodeError:
-        note(f"not JSON: {line[:70]}")
-        return []
-    event = env.get("event", "")
-    if event in ("config.set", ""):
-        return []
-    # The form's fields, in the order the manifest declared them — which is the
-    # order this script's positional arguments are in, because both come from
-    # the same `[[action]]`.
-    params = (env.get("data") or {}).get("params") or {}
-    return [event] + [str(v) for v in params.values()]
 
 
 def handle(line: str, ctl: Control, rng: random.Random) -> None:

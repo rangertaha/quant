@@ -37,6 +37,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from _wire import decode
+
 # --- the world -------------------------------------------------------------
 
 # Wider than the console's built-in mock, which is crypto-only: a news pane on a
@@ -371,7 +373,7 @@ def handle(line: str, ctl: Control, rng: random.Random) -> None:
     silently drops what it does not understand is worse than none, because the
     operator sees the action fire and nothing happen.
     """
-    parts = line.strip().split()
+    parts = decode(line)
     if not parts:
         return
     cmd, args = parts[0], parts[1:]

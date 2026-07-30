@@ -1104,6 +1104,73 @@ mod tests {
         assert_eq!(statuses.len(), 4);
     }
 
+    /// **A node never complains about the console's own startup line.**
+    ///
+    /// Every node is sent a `config.set` on stdin the moment it starts. A script
+    /// that reads its control channel as plain text sees that envelope as an
+    /// unrecognised command and says so — on every run, into its own log, where
+    /// the operator reads it as the node being broken.
+    ///
+    /// It shipped exactly that way: `gen.py` learnt to decode the envelope and
+    /// `news.py` did not, because the rule lived in one script instead of
+    /// beside both. `services/_wire.py` is now the one decoder; this is what
+    /// stops the two drifting again.
+    #[test]
+    fn a_bundled_service_is_not_told_off_for_the_startup_config() {
+        let ok = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("SKIPPED: no python3 on this machine");
+            return;
+        }
+        for stem in ["gen", "news"] {
+            let Some(script) = service(stem) else {
+                eprintln!("SKIPPED {stem}: services/{stem}.py is not there");
+                continue;
+            };
+            let mut m = manager();
+            let bus = Arc::clone(m.bus());
+            m.start(
+                stem,
+                &Entry {
+                    kind: Kind::Service,
+                    command: vec![
+                        "python3".into(),
+                        script.to_string_lossy().into_owned(),
+                        "--seed".into(),
+                        "1".into(),
+                    ],
+                    enabled: true,
+                    params: toml::Table::new(),
+                },
+            );
+            // Wait until it is really producing, so the startup line has had
+            // every chance to be answered.
+            let up = eventually(|| {
+                bus.lock()
+                    .map(|b| b.topics().any(|(_, t)| t.series_len() > 0))
+                    .unwrap_or(false)
+            });
+            let (.., st) = m.statuses().into_iter().next().expect("one node");
+            m.shutdown();
+            assert!(up, "{stem} never produced: {:?}", st.last);
+
+            let complained: Vec<&String> = st
+                .log
+                .iter()
+                .filter(|l| l.contains("config.set") || l.contains("unknown command"))
+                .collect();
+            assert!(
+                complained.is_empty(),
+                "{stem} reported the console's own startup line as a problem: {complained:?}"
+            );
+        }
+    }
+
     /// Backoff grows and then stops growing.
     #[test]
     fn backoff_is_exponential_and_capped() {
