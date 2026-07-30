@@ -147,9 +147,20 @@ python3 services/news.py --count 5         | quantui validate
 `quantui validate` and the manager classify a line through the same function, so
 a script that validates clean behaves the same way when the console runs it.
 
-**Still open: stdin.** The control channels documented above are plain text
-(`rate 200`, `only fx`, `breaking`), and §3 says every inbound line is a JSON
-object carrying an `id` so an error can be attached to the pane and the field
-that caused it. Nothing writes to these scripts' stdin yet — custom actions are
-`task-manager.md` build step 8 — so the gap costs nothing today. It is the next
-thing to close, and it closes in `console-plugins.md`, not here.
+**stdin is closed too.** `_wire.py` decodes BOTH forms: the console's JSON
+envelope (an `id`, an `event`, its `data`) and the plain `rate 200` a human
+types at a pipe. Typing an envelope by hand to pause a feed is a reason not to
+have a control channel at all, so neither caller is second class.
+
+A `config.set` is answered by being IGNORED — it is the stored configuration,
+sent to every node on start, and a script that takes its settings from argv has
+nothing to do with it.
+
+**`_wire.py` is shared, and that is the point.** Everything else here is
+standalone; how an inbound line is READ is not a per-script decision. When it
+was, `gen.py` learnt the envelope and `news.py` did not, so every run of
+`news.py` under the manager reported the console's own startup line as an
+unknown command — one script right, one wrong, about a rule neither owns. It
+mirrors `node::wire::classify` on the Rust side, which exists for the same
+reason. Still standard library only: Python puts a script's own directory on
+`sys.path`, so the import needs no packaging and nothing to install.
