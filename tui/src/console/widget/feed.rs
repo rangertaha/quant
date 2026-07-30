@@ -17,7 +17,8 @@
 //! measurement plus its sorted tags — which is unique by construction. Every row
 //! identity this console has got wrong was one somebody made up.
 
-use super::super::paint::row::{Cell, Row, Tone};
+use super::super::paint::row::{Align, Cell, Row, Tone};
+use super::grid::{Column, GridCell, GridRow};
 use crate::node::bus::{Bus, Topic};
 use crate::node::point::FieldValue;
 
@@ -276,6 +277,93 @@ fn show(v: &FieldValue) -> String {
         FieldValue::Decimal(d) => d.as_str().to_string(),
         FieldValue::Bool(b) => b.to_string(),
         FieldValue::Json(j) => j.to_string(),
+    }
+}
+
+/// A topic as a GRID's input: its columns, and its rows.
+///
+/// **This is the seam `console-plugins.md` §6 describes** — "a pane is a
+/// subscription to a topic plus a view over the materialised table". The
+/// subscription is the topic; [`Grid`](super::grid::Grid) is the view, and it
+/// already carries the cursor, the filters, the highlights, the alerts, the
+/// search and the column window. Producing its two input types here is the
+/// whole of what a feed has to do to get all of that.
+///
+/// **A numeric cell carries its NUMBER, not just its rendering.** The grid's
+/// rules compare against the number when it is there, and comparing the
+/// rendering is wrong in a way that looks right: `change_pct` renders as
+/// `+2.10%`, which does not parse as a float, so `pct lt 0` fell through to
+/// bytewise ordering — where `+` sorts below `0` — and matched every gain. That
+/// bug is `table::figure`'s reason for existing and it applies verbatim here.
+pub fn table(topic: &Topic, cols: &[String]) -> (Vec<Column>, Vec<GridRow>) {
+    let columns: Vec<Column> = cols
+        .iter()
+        .map(|id| Column {
+            key: id.clone(),
+            title: id.to_uppercase(),
+            align: if numeric(topic, id) {
+                Align::Right
+            } else {
+                Align::Left
+            },
+        })
+        .collect();
+
+    let rows: Vec<GridRow> = topic
+        .latest()
+        .map(|(key, p)| {
+            let cells = cols
+                .iter()
+                .map(|id| {
+                    if is_tag(topic, id) {
+                        return GridCell::text(p.tags.get(id).cloned().unwrap_or_default());
+                    }
+                    match p.fields.get(id) {
+                        // A field a point does not carry draws EMPTY, not zero.
+                        // An absent strike on an equity is not a strike of
+                        // nought, and no rule should match it as one.
+                        None => GridCell::text(String::new()),
+                        Some(v) => {
+                            let cell = GridCell::text(show(v));
+                            match as_number(v) {
+                                Some(x) => cell.valued(x),
+                                None => cell,
+                            }
+                        }
+                    }
+                })
+                .collect();
+            GridRow {
+                key: key.clone(),
+                cells,
+            }
+        })
+        .collect();
+
+    (columns, rows)
+}
+
+/// Is this column's declared type a numeric one?
+fn numeric(topic: &Topic, id: &str) -> bool {
+    topic.schema.field(id).is_some_and(|f| f.ty.is_numeric())
+}
+
+/// A field value as a NUMBER, for the grid's rules to compare against.
+///
+/// A `Decimal` goes through `f64` HERE and only here: comparison needs an
+/// ordering and the exact text stays on the cell, so the rendering an operator
+/// reads is still the exact one. What is lost is precision in a `>` test on a
+/// number with more digits than a float holds, which is the trade every rule
+/// engine makes; what is NOT lost is the price on screen.
+fn as_number(v: &FieldValue) -> Option<f64> {
+    match v {
+        FieldValue::Integer(n) | FieldValue::Timestamp(n) | FieldValue::Duration(n) => {
+            Some(*n as f64)
+        }
+        FieldValue::Float(x) => Some(*x),
+        FieldValue::Decimal(d) => d.as_str().parse::<f64>().ok(),
+        FieldValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        FieldValue::Text(_) | FieldValue::Enum(_) | FieldValue::Json(_) => None,
     }
 }
 

@@ -666,6 +666,13 @@ pub struct FiredAlert {
 }
 
 /// The grid's persistent interaction + config state.
+///
+/// `Clone` so the renderer can take a working copy: `render` needs the drawn
+/// AREA to size its vertical window, and the renderer is the only thing that
+/// knows the rect. Cloning is the honest way to give it that without handing
+/// `&mut` to a draw path — a Grid is a handful of rules and strings, and there
+/// are as many of them as there are panes.
+#[derive(Clone)]
 pub struct Grid {
     mode: Mode,
     /// Cursor row, an index into the *filtered* rows — where the cursor is,
@@ -1016,6 +1023,37 @@ impl Grid {
     }
 
     /// Scroll the cursor by a few rows (mouse wheel). Returns whether it moved.
+    /// Move the row cursor by `by`, clamped to the rows currently VISIBLE.
+    ///
+    /// Clamped against the filtered set, not the raw one: with a filter up, the
+    /// last row is the last row an operator can see, and a cursor past it is a
+    /// selection on something not on screen.
+    ///
+    /// Public because the console drives this from its keymap. `handle_key` is
+    /// the grid's own `match` and the console deliberately does NOT use it —
+    /// the widget's keys are trie bindings now, so that they can be rebound,
+    /// counted and listed. This is the verb behind `row-down`.
+    pub fn move_cursor(&mut self, by: isize, columns: &[Column], rows: &[GridRow]) {
+        let n = self.filtered(columns, rows).len();
+        if n == 0 {
+            return;
+        }
+        let at = self.cursor.min(n - 1);
+        self.cursor = crate::clamped((at as isize).saturating_add(by), 0, n as isize - 1) as usize;
+    }
+
+    /// Put the cursor on the first or last VISIBLE row.
+    pub fn cursor_to_end(&mut self, last: bool, columns: &[Column], rows: &[GridRow]) {
+        let n = self.filtered(columns, rows).len();
+        self.cursor = if last { n.saturating_sub(1) } else { 0 };
+    }
+
+    /// Where the cursor is, clamped to what is visible.
+    pub fn cursor_at(&self, columns: &[Column], rows: &[GridRow]) -> usize {
+        let n = self.filtered(columns, rows).len();
+        self.cursor.min(n.saturating_sub(1))
+    }
+
     pub fn scroll(&mut self, up: bool, columns: &[Column], rows: &[GridRow]) -> bool {
         let n = self.filtered(columns, rows).len();
         if n == 0 {
@@ -2272,7 +2310,20 @@ impl Grid {
                     .map(|cell| super::super::paint::text::cols(&cell.text))
                     .max()
                     .unwrap_or(0);
-                header.max(data)
+                // **NO COLUMN MAY STARVE THE REST.** A column is as wide as its
+                // widest visible cell, which is right until one cell is
+                // enormous: a Polymarket token id is 78 digits and a Kalshi
+                // ticker 59 characters, and `window_cols` then spends the whole
+                // horizontal budget on it — the grid drew one column of
+                // identifiers and nothing anyone was looking for.
+                //
+                // A share of the width rather than a fixed number, because the
+                // right cap on a wide monitor is not the right cap in a split,
+                // and never below 8 or a narrow pane truncates everything to
+                // nothing. `render_rows` applies the same rule when it draws;
+                // this is the half that decides how many columns FIT.
+                let cap = (self.area_w as usize / 3).max(8);
+                header.max(data).min(cap)
             })
             .collect()
     }

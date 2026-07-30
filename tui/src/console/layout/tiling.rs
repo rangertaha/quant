@@ -484,13 +484,6 @@ pub struct App {
     /// current value of every series, which a queue it never subscribed to
     /// cannot give it.
     pub bus: std::sync::Arc<std::sync::Mutex<super::super::super::node::Bus>>,
-    /// Which ROW each pane's cursor is on — an index into the rows the pane
-    /// draws, the header excluded.
-    ///
-    /// Per pane, like `pane_scroll` beside it, because two table panes on one
-    /// feed are two independent readings of it and a single cursor would move
-    /// in both.
-    pane_cursor: std::collections::BTreeMap<u64, usize>,
     /// The row-action menu, if one is open.
     ///
     /// At most one. It is a modal on the row it was opened on, and a second
@@ -505,6 +498,19 @@ pub struct App {
     /// stack in a process that runs for weeks is another unbounded buffer if
     /// nothing caps it.
     col_undo: std::collections::BTreeMap<u64, Vec<Vec<String>>>,
+    /// The VIEW over each feed pane's table: cursor, filters, highlights,
+    /// alerts, search, and the column window.
+    ///
+    /// `console-plugins.md` §6's other half — a pane is a subscription plus a
+    /// view, and [`Grid`](super::super::widget::grid::Grid) is the view. It had
+    /// no production caller at all while feed panes drew rows themselves, so
+    /// live data could not be filtered or searched and the console was slowly
+    /// re-growing what this already does.
+    ///
+    /// Rebuilt from the pane's config when that changes, so a column deleted
+    /// with `dd` reaches the view; the INTERACTION (cursor, query, mode) is
+    /// carried across by `adopt_interaction`, which exists for exactly that.
+    grids: std::collections::BTreeMap<u64, (serde_json::Value, super::super::widget::grid::Grid)>,
     /// The yanked column, if any — vim's unnamed register, one column wide.
     ///
     /// One register shared by every pane on purpose: yanking in one table and
@@ -1045,10 +1051,10 @@ impl App {
                 ))
             },
             bus: std::sync::Arc::new(std::sync::Mutex::new(super::super::super::node::Bus::new())),
-            pane_cursor: std::collections::BTreeMap::new(),
             row_menu: None,
             pane_col: std::collections::BTreeMap::new(),
             col_undo: std::collections::BTreeMap::new(),
+            grids: std::collections::BTreeMap::new(),
             yanked_col: None,
             entered: None,
             topic_pick: None,
@@ -1759,6 +1765,7 @@ impl App {
         // placed editor would be a window-manager shortcut instead.
         self.reconcile_configs();
         self.reconcile_pane_state();
+        self.reconcile_grids();
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
         self.reconcile_entered();
@@ -2212,7 +2219,7 @@ impl App {
             if let Some((_, _, rows)) = self.focused_feed() {
                 let n = rows.len().saturating_sub(1);
                 if n > 0 {
-                    parts.push(format!("row {}/{n}", self.cursor_of(pane, n) + 1));
+                    parts.push(format!("row {}/{n}", self.row_cursor(pane) + 1));
                 }
             }
         }
@@ -2552,11 +2559,67 @@ impl App {
         out
     }
 
+    /// The view for `pane`, built from its config and kept in step with it.
+    ///
+    /// **Rebuilt when the config changes, interaction carried across.** A column
+    /// deleted with `dd` is a config change, and the view has to see it; but
+    /// rebuilding naively would also throw away the cursor, the search and the
+    /// mode, so a keystroke that hid a column would jump the operator back to
+    /// row zero. `Grid::adopt_interaction` exists for precisely that and this is
+    /// its caller.
+    fn grid_for(&mut self, pane: u64) -> &mut super::super::widget::grid::Grid {
+        use super::super::widget::grid::Grid;
+        let (_, config) = self.pane_config(pane);
+        // Keyed on the CONFIG it was built from, so a rebuild happens when that
+        // changes and not once per frame. Rebuilding every frame would be
+        // correct — `adopt_interaction` carries the cursor — but it would
+        // reallocate the rule set on every tick of a 5,000/s feed.
+        let stale = self
+            .grids
+            .get(&pane)
+            .is_none_or(|(built_from, _)| *built_from != config);
+        if stale {
+            let map: std::collections::BTreeMap<String, serde_json::Value> = config
+                .as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let mut fresh = Grid::from_config(&map);
+            fresh.set_default_actions(&self.default_actions);
+            if let Some((_, prev)) = self.grids.get(&pane) {
+                fresh.adopt_interaction(prev);
+            }
+            self.grids.insert(pane, (config, fresh));
+        }
+        &mut self
+            .grids
+            .get_mut(&pane)
+            .expect("just inserted if it was missing")
+            .1
+    }
+
+    /// Build or refresh the view for every pane that draws a feed.
+    ///
+    /// **The render path cannot do this itself.** `grid_for` needs `&mut self`
+    /// and the walk borrows the app; without this the renderer fell back to an
+    /// empty grid for any pane whose view had never been built by a keystroke,
+    /// so a pane the operator had not touched showed unfiltered rows while its
+    /// config said otherwise. Run beside the other reconciles, on every key and
+    /// every frame, so "what is configured" and "what is drawn" cannot differ
+    /// by a frame.
+    fn reconcile_grids(&mut self) {
+        for pane in self.all_panes() {
+            let (kind, _) = self.pane_config(pane);
+            if super::super::widget::kind::takes_a_feed(&kind) {
+                let _ = self.grid_for(pane);
+            }
+        }
+    }
+
     /// Drop per-pane state belonging to panes that are gone.
     ///
     /// **A map keyed by pane id must be pruned with the panes.** Ids come from
     /// a monotonic counter and are never reused, so every closed pane left an
-    /// entry in `pane_scroll`, `pane_cursor`, `pane_col` and `col_undo` that
+    /// entry in `pane_scroll`, `pane_col`, `col_undo` and `grids` that
     /// nothing would ever look at again and nothing would ever remove. In a
     /// process this codebase says runs for weeks, opening and closing panes is
     /// ordinary work, and `col_undo` leaks up to `COL_UNDO_CAP` column orders
@@ -2571,9 +2634,9 @@ impl App {
         let live = self.all_panes();
         let keep = |id: &u64| live.contains(id);
         self.pane_scroll.retain(|id, _| keep(id));
-        self.pane_cursor.retain(|id, _| keep(id));
         self.pane_col.retain(|id, _| keep(id));
         self.col_undo.retain(|id, _| keep(id));
+        self.grids.retain(|id, _| keep(id));
     }
 
     /// Bring [`App::configs`] back in line with the tree: **a state for every
@@ -2704,9 +2767,20 @@ impl App {
     /// CLAMPED where it is READ. A feed that shrinks under a stored index is
     /// how the marker ends up on one row while the menu acts on another — the
     /// same rule, and the same reason, as the config editor's row cursor.
-    pub(crate) fn cursor_of(&self, pane: u64, rows: usize) -> usize {
-        let at = self.pane_cursor.get(&pane).copied().unwrap_or(0);
-        at.min(rows.saturating_sub(1))
+    /// Which row a pane's cursor is on, from the VIEW that owns it.
+    ///
+    /// One accessor, so nothing reads a second cursor. `pane_cursor` used to be
+    /// that second one and is gone: the grid knows which rows a filter is
+    /// hiding, and a cursor kept beside it would select rows the operator
+    /// cannot see the moment a filter is up.
+    pub(crate) fn row_cursor(&self, pane: u64) -> usize {
+        let Some((columns, rows)) = self.grid_input(pane) else {
+            return 0;
+        };
+        self.grids
+            .get(&pane)
+            .map(|(_, g)| g.cursor_at(&columns, &rows))
+            .unwrap_or(0)
     }
 
     /// The editor in the FOCUSED pane, if the focused pane is one.
@@ -3170,23 +3244,40 @@ impl App {
         let Some(pane) = self.focused_pane().map(Tile::id) else {
             return;
         };
-        let Some((_, _, rows)) = self.focused_feed() else {
+        let Some((columns, rows)) = self.grid_input(pane) else {
             return;
         };
-        let n = rows.len().saturating_sub(1);
-        if n == 0 {
-            return;
+        // THE GRID'S cursor, not a second one beside it. It is the thing that
+        // knows which rows a filter is hiding, and a cursor that did not would
+        // select rows the operator cannot see.
+        let g = self.grid_for(pane);
+        match by {
+            isize::MIN => g.cursor_to_end(false, &columns, &rows),
+            isize::MAX => g.cursor_to_end(true, &columns, &rows),
+            _ => g.move_cursor(by, &columns, &rows),
         }
-        let at = self.cursor_of(pane, n);
-        let to = match by {
-            isize::MIN => 0,
-            isize::MAX => n - 1,
-            // Through the shared clamp: `Ord::clamp` panics when the bounds
-            // cross, and this file has shipped that crash three times.
-            _ => crate::clamped((at as isize).saturating_add(by), 0, n as isize - 1) as usize,
-        };
-        self.pane_cursor.insert(pane, to);
         self.dirty = true;
+    }
+
+    /// A pane's table, as the grid's two inputs.
+    #[allow(clippy::type_complexity)]
+    fn grid_input(
+        &self,
+        pane: u64,
+    ) -> Option<(
+        Vec<super::super::widget::grid::Column>,
+        Vec<super::super::widget::grid::GridRow>,
+    )> {
+        use super::super::widget::feed;
+        let (kind, config) = self.pane_config(pane);
+        if !super::super::widget::kind::takes_a_feed(&kind) {
+            return None;
+        }
+        let bus = self.bus.lock().ok()?;
+        let name = feed::bind(&bus, &config).topic()?.to_string();
+        let topic = bus.topic(&name)?;
+        let cols = feed::columns(topic, &config);
+        Some(feed::table(topic, &cols))
     }
 
     /// Move the column cursor by `by`, clamped.
@@ -3215,16 +3306,17 @@ impl App {
         let Some(pane) = self.focused_pane().map(Tile::id) else {
             return;
         };
-        let Some((_, _, rows)) = self.focused_feed() else {
+        let Some((columns, rows)) = self.grid_input(pane) else {
             return;
         };
-        let n = rows.len().saturating_sub(1);
-        if n == 0 {
+        // THE ROW THE GRID HAS THE CURSOR ON, from its FILTERED view — acting
+        // on a row a filter is hiding is the bug a second cursor would cause.
+        let g = self.grid_for(pane);
+        let Some(key) = g.selected_key(&columns, &rows) else {
             self.say("no rows to act on", Severity::Warn);
             return;
-        }
-        let at = self.cursor_of(pane, n);
-        self.open_row_menu(pane, at, &rows);
+        };
+        self.open_row_menu_for(pane, key);
     }
 
     /// One column operation, on the column under the cursor.
@@ -3313,12 +3405,8 @@ impl App {
     }
 
     /// Drop the action menu on the row the cursor is on.
-    fn open_row_menu(&mut self, pane: u64, at: usize, rows: &[super::super::paint::row::Row]) {
+    fn open_row_menu_for(&mut self, pane: u64, row_key: String) {
         use super::super::widget::rowmenu;
-        // `at` indexes DATA rows; `rows[0]` is the header.
-        let Some(row) = rows.get(at + 1) else {
-            return;
-        };
         let (_, config) = self.pane_config(pane);
         // What the NODE declares, off the manifest the bus is holding — the
         // actions specific to the feed the operator is looking at.
@@ -3351,7 +3439,7 @@ impl App {
             self.say("no actions for this row", Severity::Warn);
             return;
         }
-        self.row_menu = Some(rowmenu::RowMenu::open(pane, row.key.clone(), 0, offers));
+        self.row_menu = Some(rowmenu::RowMenu::open(pane, row_key, 0, offers));
     }
 
     /// Perform a chosen row action.
@@ -5609,6 +5697,7 @@ impl App {
         // will move it, in a pane an overlay has taken the keys from, is a lie
         // the operator acts on.
         self.reconcile_pane_state();
+        self.reconcile_grids();
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
         self.reconcile_entered();
@@ -5634,11 +5723,11 @@ impl App {
         // marker that says the arrows will move it, in a pane an overlay has
         // taken the keys from, is a lie the operator acts on.
         cx = cx.rows_of(
-            &self.pane_cursor,
             &self.pane_col,
             self.row_menu.as_ref(),
             self.topic_pick.as_ref(),
             entered_pane,
+            &self.grids,
             rows_live,
         );
         // The tiling layer first, then the floating one ON TOP of it. Drawing
@@ -10693,12 +10782,8 @@ mod tests {
         app.handle_key(key(KeyCode::Char('i'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
-        assert_eq!(app.pane_cursor.get(&a).copied(), Some(2));
-        assert_eq!(
-            app.pane_cursor.get(&b).copied(),
-            None,
-            "the other pane's cursor did not move"
-        );
+        assert_eq!(app.row_cursor(a), 2);
+        assert_eq!(app.row_cursor(b), 0, "the other pane's cursor did not move");
 
         // Delete a column in the first. The second keeps all of them.
         app.handle_key(key(KeyCode::Char('l'), false)); // column cursor -> px
@@ -11397,12 +11482,87 @@ mod tests {
         assert_eq!(app.level(), "pane", "and it stayed at rest");
     }
 
+    /// **A feed pane draws through the GRID, so live data can be filtered.**
+    ///
+    /// `Grid` carries the cursor, filters, highlights, alerts, search and the
+    /// column window, and it had NO production caller: feed panes rendered rows
+    /// themselves, so none of that reached live data and the console was slowly
+    /// re-growing the parts of it that were easiest to notice missing — a row
+    /// cursor, column ops, an action menu.
+    ///
+    /// This is `console-plugins.md` §6 — "a subscription to a topic plus a view
+    /// over the materialised table". The subscription is the topic; the grid is
+    /// the view.
+    #[test]
+    fn a_feed_pane_is_a_view_over_its_topic_and_can_be_filtered() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "sym"}],
+            "fields": [{"id": "px", "type": "decimal"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for (sym, px) in [("AAA", "10"), ("BBB", "200"), ("CCC", "3000")] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"sym": sym}, "fields": {"px": px}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+        let pane = {
+            let _ = frame(&mut app, 120, 20);
+            app.focused_pane().map(Tile::id).expect("a pane")
+        };
+
+        let f = frame(&mut app, 120, 20);
+        for sym in ["AAA", "BBB", "CCC"] {
+            assert!(f.contains(sym), "{sym} is missing before filtering:\n{f}");
+        }
+
+        // A FILTER, in the pane's own config — the same key the config editor
+        // writes, which is the point: one config surface for live data.
+        app.set_leaf_config(
+            pane,
+            &serde_json::json!({ "filters": [{ "col": "px", "op": "gt", "value": 100 }] }),
+        );
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            !f.contains("AAA"),
+            "the filter did not reach the live feed — px 10 is not > 100:\n{f}"
+        );
+        assert!(
+            f.contains("BBB") && f.contains("CCC"),
+            "the filter removed rows it should have kept:\n{f}"
+        );
+
+        // AND THE CURSOR IS THE GRID'S, so it moves within what is visible.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('G'), false));
+        assert_eq!(
+            app.row_cursor(pane),
+            1,
+            "`G` went past the filtered end — a cursor that does not know what \
+             a filter hid selects rows nobody can see"
+        );
+    }
+
     /// **Per-pane state is pruned when its pane closes.**
     ///
     /// Pane ids come from a monotonic counter and are never reused, so a map
     /// keyed by one grows forever unless something removes the dead entries.
-    /// `configs` had that rule; `pane_scroll`, `pane_cursor`, `pane_col` and
-    /// `col_undo` were added afterwards and did not — which is the shape of the
+    /// `configs` had that rule; `pane_scroll`, `pane_col`, `col_undo` and
+    /// `grids` were added afterwards and did not — which is the shape of the
     /// mistake rather than any one of them being careless. In a process this
     /// codebase says runs for weeks, opening and closing panes is ordinary
     /// work.
@@ -11443,7 +11603,7 @@ mod tests {
             let _ = frame(&mut app, 120, 20);
             let pane = app.focused_pane().map(Tile::id).expect("the new pane");
             app.handle_key(key(KeyCode::Char('i'), false));
-            app.handle_key(key(KeyCode::Char('j'), false)); // pane_cursor
+            app.handle_key(key(KeyCode::Char('j'), false)); // grids
             app.handle_key(key(KeyCode::Char('l'), false)); // pane_col
             app.handle_key(key(KeyCode::Char('d'), false));
             app.handle_key(key(KeyCode::Char('d'), false)); // col_undo
@@ -11458,7 +11618,7 @@ mod tests {
                 "pane_scroll",
                 app.pane_scroll.keys().copied().collect::<Vec<_>>(),
             ),
-            ("pane_cursor", app.pane_cursor.keys().copied().collect()),
+            ("grids", app.grids.keys().copied().collect()),
             ("pane_col", app.pane_col.keys().copied().collect()),
             ("col_undo", app.col_undo.keys().copied().collect()),
             ("configs", app.configs.keys().copied().collect()),
@@ -11614,25 +11774,17 @@ mod tests {
         app.handle_key(key(KeyCode::Char('3'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
         assert_eq!(
-            app.pane_cursor.get(&pane).copied(),
-            Some(3),
+            app.row_cursor(pane),
+            3,
             "a count did not reach the widget's own key"
         );
 
         // And `G` / `g g` still work, which is what the count must not break.
         app.handle_key(key(KeyCode::Char('G'), false));
-        assert_eq!(
-            app.pane_cursor.get(&pane).copied(),
-            Some(5),
-            "G is the last row"
-        );
+        assert_eq!(app.row_cursor(pane), 5, "G is the last row");
         app.handle_key(key(KeyCode::Char('g'), false));
         app.handle_key(key(KeyCode::Char('g'), false));
-        assert_eq!(
-            app.pane_cursor.get(&pane).copied(),
-            Some(0),
-            "`g g` is the first"
-        );
+        assert_eq!(app.row_cursor(pane), 0, "`g g` is the first");
 
         // `g t` is inherited from `normal` and must still resolve INSIDE a
         // widget — a bare `g` bound here would have eaten its first key.
@@ -11857,7 +12009,7 @@ mod tests {
             "bare `l` at PANE must move the focus, which is what the keymap declares"
         );
         assert!(
-            app.pane_cursor.is_empty(),
+            app.row_cursor(b) == 0 && app.row_cursor(a) == 0,
             "and must not have moved a row cursor instead"
         );
 
@@ -11865,11 +12017,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('i'), false));
         assert_eq!(app.level(), "widget", "`i` descended");
         app.handle_key(key(KeyCode::Char('j'), false));
-        assert_eq!(
-            app.pane_cursor.get(&b).copied(),
-            Some(1),
-            "inside, `j` moves the row cursor"
-        );
+        assert_eq!(app.row_cursor(b), 1, "inside, `j` moves the row cursor");
         assert_eq!(
             app.focused_pane().map(Tile::id),
             Some(b),

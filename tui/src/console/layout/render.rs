@@ -157,8 +157,6 @@ pub(crate) struct Ctx<'a> {
     /// eight times a frame, and two of them could draw different instants of the
     /// same feed — a total that did not match the rows above it.
     feed: Option<&'a crate::node::bus::Bus>,
-    /// Which row each pane's cursor is on, and the menu open on one of them.
-    cursor: Option<&'a std::collections::BTreeMap<u64, usize>>,
     /// Which COLUMN each pane's cursor is on — what `dd` would delete.
     col: Option<&'a std::collections::BTreeMap<u64, usize>>,
     menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
@@ -170,6 +168,10 @@ pub(crate) struct Ctx<'a> {
     menu_live: bool,
     /// Which pane the operator has stepped INTO, if any.
     entered: Option<u64>,
+    /// The VIEW for each feed pane — cursor, filters, search, highlights.
+    grids: Option<
+        &'a std::collections::BTreeMap<u64, (serde_json::Value, super::super::widget::grid::Grid)>,
+    >,
 }
 
 impl<'a> Ctx<'a> {
@@ -182,30 +184,33 @@ impl<'a> Ctx<'a> {
             selected: None,
             tabs: None,
             feed: None,
-            cursor: None,
             col: None,
             menu: None,
             pick: None,
             menu_live: false,
             entered: None,
+            grids: None,
         }
     }
 
     /// Draw row cursors from `cursor`, and `menu` if one is open.
     pub(crate) fn rows_of(
         mut self,
-        cursor: &'a std::collections::BTreeMap<u64, usize>,
         col: &'a std::collections::BTreeMap<u64, usize>,
         menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
         pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
         entered: Option<u64>,
+        grids: &'a std::collections::BTreeMap<
+            u64,
+            (serde_json::Value, super::super::widget::grid::Grid),
+        >,
         live: bool,
     ) -> Ctx<'a> {
-        self.cursor = Some(cursor);
         self.col = Some(col);
         self.menu = menu;
         self.pick = pick;
         self.entered = entered;
+        self.grids = Some(grids);
         self.menu_live = live;
         self
     }
@@ -563,66 +568,35 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         match bound.topic().and_then(|t| bus.topic(t).map(|top| (t, top))) {
             Some((name, topic)) => {
                 let cols = feed::columns(topic, &config);
-                let mut rows = feed::rows(topic, &cols);
-                // THE CURSOR ROW, toned. `render_rows` paints a uniformly-toned
-                // row as one continuous bar, which is what makes a selection
-                // read as a selection rather than as coloured text.
+                // **THROUGH THE GRID.** It owns the cursor, the filters, the
+                // highlights, the alerts, the search and the column window —
+                // and until feed panes drew through it, live data could use
+                // none of that while the console slowly re-grew the parts of it
+                // that were easiest to notice missing.
                 //
-                // `+ 1` because row zero is the header: the cursor indexes DATA
-                // rows, and the two must not drift or the marker sits one row
-                // off what Enter acts on.
-                let data_rows = rows.len().saturating_sub(1);
-                let at = cx
-                    .cursor
-                    .and_then(|c| c.get(id))
-                    .copied()
-                    .unwrap_or(0)
-                    .min(data_rows.saturating_sub(1));
-                if data_rows > 0 {
-                    if let Some(row) = rows.get_mut(at + 1) {
-                        for cell in &mut row.cells {
-                            cell.tone = super::super::paint::row::Tone::Focus;
-                        }
-                    }
-                }
-                // THE COLUMN CURSOR, marked on the header alone.
-                //
-                // The header rather than the whole column, deliberately:
-                // `render_rows` paints a uniformly-toned row as one continuous
-                // bar, so toning one cell of the cursor ROW differently would
-                // break that bar and the row cursor would stop reading as a
-                // selection. The header says which column `dd` takes, which is
-                // what the operator needs to know before pressing it.
-                let col_at = cx
-                    .col
-                    .and_then(|c| c.get(id))
-                    .copied()
-                    .unwrap_or(0)
-                    .min(cols.len().saturating_sub(1));
-                if let Some(cell) = rows.first_mut().and_then(|h| h.cells.get_mut(col_at)) {
-                    cell.tone = super::super::paint::row::Tone::Focus;
-                }
-                // One row is the header alone: the shape is known and no point
-                // has landed. That is a real state — a node that declared and
-                // has not ticked — and it reads correctly as an empty table.
-                let top = cx.scroll.and_then(|s| s.get(id)).copied().unwrap_or(0);
-                // The topic NAME on the first line when the pane did not choose
-                // it. A pane showing the only feed on the bus is convenient; a
-                // pane showing it without saying which it is would be a pane
-                // that lies quietly the moment a second feed appears.
+                // A pane with no grid yet draws with a default one rather than
+                // nothing: the view is built on the next key or frame, and an
+                // empty pane for one tick is not worth a branch that could
+                // disagree with the real path.
+                let (columns, grid_rows) = feed::table(topic, &cols);
+                // A pane with no view YET draws through an empty one rather
+                // than not at all: it is built on the next key or frame, and
+                // one blank tick is not worth a second draw path that could
+                // disagree with the real one.
+                let fallback = super::super::widget::grid::Grid::from_config(&Default::default());
+                let grid = cx
+                    .grids
+                    .and_then(|g| g.get(id))
+                    .map(|(_, g)| g)
+                    .unwrap_or(&fallback);
+
                 let mut head_text = String::new();
                 if matches!(bound, feed::Bound::OnlyOne(_)) {
                     head_text.push_str(&format!("{name} — the only feed running"));
                 }
                 // **HOW TO GET IN.** PANE is a resting level, so bare keys move
-                // the FOCUS and not the cursor — and that is invisible: the
-                // first thing anyone does with a table full of rows is press
-                // `j`, watch the focus jump to the next pane, and conclude the
-                // grid does not scroll. Reported the moment it was tried.
-                //
-                // Only while the pane has the keyboard and the operator is not
-                // already inside, because after that it answers a question
-                // nobody is asking.
+                // the FOCUS and not the cursor — invisible until someone
+                // presses `j` and watches the focus leave.
                 if on_focus && cx.entered != Some(*id) {
                     if !head_text.is_empty() {
                         head_text.push_str(" · ");
@@ -638,17 +612,24 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                 } else {
                     inner
                 };
-                // Follow the cursor: an Enter on a row below the fold must act
-                // on a row the operator can see.
-                let visible = body_area.height as usize;
-                let top = super::super::paint::ui::window_start(top, at, visible, data_rows);
-                render_rows(f, body_area, &rows, &theme, top, on_focus);
+
+                // **THE GRID RENDERS ITSELF**, including its own header, cursor
+                // bar, filtering and column window. It is handed the area so its
+                // vertical window matches what is on screen.
+                let rows = {
+                    let mut g = grid.clone();
+                    g.set_area(body_area.width, body_area.height);
+                    g.render(&columns, &grid_rows)
+                };
+                let at = grid.cursor_at(&columns, &grid_rows);
+                render_rows(f, body_area, &rows, &theme, 0, on_focus);
 
                 // THE ROW MENU, hanging off the cursor row at its RIGHT edge,
                 // and the form it may have opened. Drawn last, over the rows,
                 // because that is what a dropped-down list is.
                 if let Some(menu) = cx.menu.filter(|m| m.pane == *id) {
-                    let row_y = body_area.y + (at.saturating_sub(top)) as u16;
+                    // `+ 1` for the grid's own header row.
+                    let row_y = body_area.y + (at as u16).saturating_add(1);
                     render_row_menu(f, &theme, body_area, row_y, menu, cx.menu_live);
                 }
                 return;
