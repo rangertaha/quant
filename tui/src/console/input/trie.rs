@@ -990,6 +990,48 @@ fn default_bindings() -> Vec<Binding> {
         b("container", "e", "layout-toggle-split", "split ⇄"),
         b("container", "=", "equalize", "equalize"),
         b("container", "r", "mode:resize", "resize mode"),
+        // WIDGET — inside a pane, reached with `i`. These are the table's, and
+        // they are DATA for the same three reasons every other binding is: an
+        // operator can rebind the keys they use most, the help page cannot
+        // drift from the `match` that actually decides, and counts come free —
+        // `3j` works because the trie parses a count, which a hand-written
+        // `match` cannot do.
+        //
+        // They were a `match` in `tiling.rs` until the level existed to hang
+        // them on. `notes.md` calls this "the one real piece of work", and the
+        // reason is the third case: **a plugin widget cannot add a line to a
+        // compiled `match`**, so as long as these lived in one they were the
+        // console's keys and not the widget's.
+        //
+        // No registry and no conflict detection is needed. `$mod` never reaches
+        // a widget, so it may claim every bare key there is and the operator can
+        // still always leave — the modifier IS the reservation.
+        b("widget", "j", "row-down", "row ↓"),
+        b("widget", "k", "row-up", "row ↑"),
+        b("widget", "down", "row-down", "row ↓"),
+        b("widget", "up", "row-up", "row ↑"),
+        // `g g`, not a bare `g`. A bare one is BOTH a complete binding here and
+        // the prefix of `g t` inherited from `normal`, and a trie asked to be
+        // two things at once has to prefer one — so the tab keys would stop
+        // working inside a widget, or first-row would. vim spells it `gg` for
+        // the same reason.
+        b("widget", "g g", "row-first", "first row"),
+        b("widget", "G", "row-last", "last row"),
+        b("widget", "enter", "row-actions", "actions on this row"),
+        b("widget", "h", "col-left", "column ←"),
+        b("widget", "l", "col-right", "column →"),
+        b("widget", "left", "col-left", "column ←"),
+        b("widget", "right", "col-right", "column →"),
+        // DOUBLED, as vim spells them: `d` alone is an operator waiting for a
+        // motion, and taking a bare `d` as "delete this" would make a
+        // half-typed `dw` destructive. The trie resolves the sequence, so the
+        // half-finished state is its `Pending` rather than a field somebody has
+        // to remember to clear.
+        b("widget", "d d", "col-delete", "delete column"),
+        b("widget", "y y", "col-yank", "yank column"),
+        b("widget", "p", "col-paste-after", "paste column after"),
+        b("widget", "P", "col-paste-before", "paste column before"),
+        b("widget", "u", "col-undo", "undo"),
         b("resize", "h", "shrink-width", "width −"),
         b("resize", "l", "grow-width", "width +"),
         b("resize", "j", "grow-height", "height +"),

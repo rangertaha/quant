@@ -188,7 +188,8 @@ pub fn columns(topic: &Topic, config: &serde_json::Value) -> Vec<String> {
 /// `every_published_key_is_one_its_handler_consumes`.
 pub const KEYS: super::super::input::keys::KeyTable = &[
     ("j k / ↑ ↓", "move the row cursor"),
-    ("g G", "first / last row"),
+    ("g g", "first row"),
+    ("G", "last row"),
     ("Enter", "act on this row"),
     ("h l / ← →", "move the column cursor"),
     ("d d", "delete the column"),
@@ -213,6 +214,20 @@ pub fn attach_hint() -> String {
         .map(|(k, _)| *k)
         .unwrap_or("Enter");
     format!("{key} to choose one")
+}
+
+/// What a BOUND pane says while the operator is still at rest outside it.
+///
+/// **PANE is a resting level: bare keys move the focus, not the cursor.** That
+/// is the design, and it is invisible — the very first thing anyone does with a
+/// table full of rows is press `j`, watch the focus jump to the next pane, and
+/// conclude the grid does not scroll. Reported the moment it was tried.
+///
+/// So the pane says how to get in, in the one place they are already looking:
+/// beside the topic it is drawing. It goes away once they are inside, because
+/// then it is answering a question nobody is asking any more.
+pub fn enter_hint() -> String {
+    "i to select · esc to leave".to_string()
 }
 
 /// Is this column a tag (part of the row's identity) or a field?

@@ -511,15 +511,6 @@ pub struct App {
     /// pasting in another is the useful case, and a per-pane register would
     /// refuse it for no reason.
     yanked_col: Option<String>,
-    /// A half-finished operator: the first `d` of `dd`, or the first `y` of
-    /// `yy`.
-    ///
-    /// Held here rather than in the console's key trie because these are the
-    /// WIDGET's keys, not the window manager's — the trie resolves bindings
-    /// that reach `command`, and a pane's own vocabulary does not. The
-    /// distinction is the one `console-plugins.md` draws: a widget owns bare
-    /// keys, and only `$mod` chords are the console's.
-    col_pending: Option<char>,
     /// The pane the operator has stepped INTO with `i`, if any.
     ///
     /// **This is what makes PANE a resting level.** Below it the levels belong
@@ -652,6 +643,20 @@ enum Owner {
     /// while looking at a list they thought they were moving through.
     Dropdown,
     None,
+}
+
+/// One column operation, on the column under a table's cursor.
+///
+/// Named rather than five booleans or five near-identical methods: they share
+/// the read of the current order and the clamp of the cursor, and splitting them
+/// is how two of the five come to disagree about which column `at` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnOp {
+    Delete,
+    Yank,
+    PasteAfter,
+    PasteBefore,
+    Undo,
 }
 
 /// What the config editor is doing to the row under its cursor.
@@ -1045,7 +1050,6 @@ impl App {
             pane_col: std::collections::BTreeMap::new(),
             col_undo: std::collections::BTreeMap::new(),
             yanked_col: None,
-            col_pending: None,
             entered: None,
             topic_pick: None,
             node_inboxes: super::super::super::node::manager::Inboxes::new(),
@@ -1581,7 +1585,6 @@ impl App {
     /// Step OUT of a widget, back to the resting level.
     fn leave_widget(&mut self) {
         self.entered = None;
-        self.col_pending = None;
         self.dirty = true;
     }
 
@@ -1594,7 +1597,6 @@ impl App {
         let focused = self.focused_pane().map(Tile::id);
         if self.entered.is_some() && self.entered != focused {
             self.entered = None;
-            self.col_pending = None;
             self.dirty = true;
         }
     }
@@ -1760,22 +1762,16 @@ impl App {
         self.reconcile_topic_pick();
         self.reconcile_entered();
         match self.input_owner() {
-            // INSIDE A WIDGET. Bare keys are the widget's — but only once the
-            // operator has stepped in with `i`.
+            // INSIDE A WIDGET the bare keys are the widget's — and they are
+            // resolved by the TRIE, under mode `widget`, like every other
+            // binding in the console. There is no intercept here any more:
+            // `level()` returns `widget` only once an operator has stepped in
+            // with `i`, and that is the whole gate.
             //
-            // That gate is the whole of `notes.md`'s design. Without it a
-            // focused table swallowed `h`/`j`/`k`/`l` and the PANE bindings that
-            // declare them as "focus left/down/up/right" never fired: the
-            // keymap said one thing and the console did another, which is worse
-            // than either behaviour on its own.
+            // The keys used to be a `match` right here, which is what made them
+            // unrebindable, invisible to the help page and impossible for a
+            // plugin widget to add to. See the `widget` block in `trie.rs`.
             //
-            // Below every overlay in `Owner::ALL` on purpose: a pane is where
-            // the keyboard RESTS, so anything that opened over it answers
-            // first. `Owner::None` covers it because a pane owns no overlay.
-            Owner::None if self.inside().is_some() && self.table_key(&k) => {
-                self.dirty = true;
-                return;
-            }
             // At PANE: the one key a feed-drawing pane answers before it is
             // entered — see `pane_key`.
             Owner::None if self.inside().is_none() && self.pane_key(&k) => {
@@ -3095,62 +3091,6 @@ impl App {
         self.open_topic_pick(pane)
     }
 
-    /// One bare key INSIDE a table widget. `true` if it took it.
-    ///
-    /// **Bare keys only.** Every window chord carries the operator's mod key, so
-    /// a pane may claim the unmodified letters and the operator can still always
-    /// leave — the modifier IS the reservation. The config editor learnt the
-    /// same rule the hard way, by swallowing `Alt-d`.
-    fn table_key(&mut self, k: &KeyEvent) -> bool {
-        use crossterm::event::KeyCode as K;
-        use crossterm::event::KeyModifiers as M;
-        if k.modifiers.intersects(M::ALT | M::CONTROL | M::SUPER) {
-            return false;
-        }
-        let Some(pane) = self.focused_pane().map(Tile::id) else {
-            return false;
-        };
-        // The HEADER is row zero of what is drawn and is not selectable, so the
-        // cursor indexes the data rows and the renderer adds one.
-        let Some((_, cols, rows)) = self.focused_feed() else {
-            return false;
-        };
-        let n = rows.len().saturating_sub(1);
-        if n == 0 {
-            return false;
-        }
-        // The COLUMN operations first: they claim `h`/`l`, `d`, `y`, `p` and
-        // `u`, none of which the row cursor wants, and a pending `d` has to eat
-        // the next key before anything else looks at it.
-        if self.column_key(pane, &cols, k) {
-            return true;
-        }
-        let at = self.cursor_of(pane, n);
-        match k.code {
-            K::Down | K::Char('j') => {
-                self.pane_cursor.insert(pane, (at + 1).min(n - 1));
-                true
-            }
-            K::Up | K::Char('k') => {
-                self.pane_cursor.insert(pane, at.saturating_sub(1));
-                true
-            }
-            K::Home | K::Char('g') => {
-                self.pane_cursor.insert(pane, 0);
-                true
-            }
-            K::End | K::Char('G') => {
-                self.pane_cursor.insert(pane, n - 1);
-                true
-            }
-            K::Enter => {
-                self.open_row_menu(pane, at, &rows);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// How many column arrangements one pane may remember.
     ///
     /// Bounded because this process runs for weeks. Deep enough that `u` walks
@@ -3173,23 +3113,87 @@ impl App {
         if stack.len() > Self::COL_UNDO_CAP {
             stack.remove(0);
         }
-        self.set_leaf_config(
-            pane,
-            &serde_json::json!({
-                "columns": now.to_vec()
-            }),
-        );
+        self.set_leaf_config(pane, &serde_json::json!({ "columns": now.to_vec() }));
     }
 
-    /// One column operation. `true` if it took the key.
+    /// Move the row cursor by `by`, clamped. `isize::MIN`/`MAX` are first/last.
     ///
-    /// vim's grammar, on columns: `h`/`l` move, `dd` deletes, `yy` yanks, `p`
-    /// and `P` paste after and before, `u` undoes. The doubled forms are vim's
-    /// own — `d` alone is an operator waiting for a motion, and taking a bare
-    /// `d` as "delete this" would make a half-typed `dw` destructive.
-    fn column_key(&mut self, pane: u64, cols: &[String], k: &crossterm::event::KeyEvent) -> bool {
-        use crossterm::event::KeyCode as K;
+    /// Clamped where it is APPLIED and again where it is read, because the feed
+    /// moves underneath it: a cursor stored against three rows and read against
+    /// one is how a menu opens on a row the operator never selected.
+    fn move_row(&mut self, by: isize) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let Some((_, _, rows)) = self.focused_feed() else {
+            return;
+        };
+        let n = rows.len().saturating_sub(1);
+        if n == 0 {
+            return;
+        }
+        let at = self.cursor_of(pane, n);
+        let to = match by {
+            isize::MIN => 0,
+            isize::MAX => n - 1,
+            // Through the shared clamp: `Ord::clamp` panics when the bounds
+            // cross, and this file has shipped that crash three times.
+            _ => crate::clamped((at as isize).saturating_add(by), 0, n as isize - 1) as usize,
+        };
+        self.pane_cursor.insert(pane, to);
+        self.dirty = true;
+    }
+
+    /// Move the column cursor by `by`, clamped.
+    fn move_col(&mut self, by: isize) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let Some((_, cols, _)) = self.focused_feed() else {
+            return;
+        };
+        if cols.is_empty() {
+            return;
+        }
+        let at = self.pane_col.get(&pane).copied().unwrap_or(0);
+        let to = crate::clamped(
+            (at.min(cols.len() - 1) as isize).saturating_add(by),
+            0,
+            cols.len() as isize - 1,
+        ) as usize;
+        self.pane_col.insert(pane, to);
+        self.dirty = true;
+    }
+
+    /// Open the action menu on the row the cursor is on.
+    fn open_row_actions(&mut self) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let Some((_, _, rows)) = self.focused_feed() else {
+            return;
+        };
+        let n = rows.len().saturating_sub(1);
+        if n == 0 {
+            self.say("no rows to act on", Severity::Warn);
+            return;
+        }
+        let at = self.cursor_of(pane, n);
+        self.open_row_menu(pane, at, &rows);
+    }
+
+    /// One column operation, on the column under the cursor.
+    fn column_op(&mut self, op: ColumnOp) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let Some((_, cols, _)) = self.focused_feed() else {
+            return;
+        };
         let n = cols.len();
+        if n == 0 {
+            return;
+        }
         let at = self
             .pane_col
             .get(&pane)
@@ -3197,99 +3201,70 @@ impl App {
             .unwrap_or(0)
             .min(n.saturating_sub(1));
 
-        // A pending operator takes the next key, whatever it is: `dx` is not
-        // `d` followed by a fresh `x`, it is a sequence that did not complete.
-        if let Some(op) = self.col_pending.take() {
-            match (op, k.code) {
-                ('d', K::Char('d')) => {
-                    if n <= 1 {
-                        // The LAST column is refused rather than deleted. An
-                        // empty table is not a view of anything, and there
-                        // would be nothing left to move the cursor to.
-                        self.say("the last column stays", Severity::Warn);
-                        return true;
-                    }
-                    let mut now = cols.to_vec();
-                    let gone = now.remove(at);
-                    self.set_columns(pane, cols.to_vec(), now);
-                    self.pane_col.insert(pane, at.min(n - 2));
-                    self.say(format!("deleted {gone} — u to undo"), Severity::Ok);
+        match op {
+            ColumnOp::Delete => {
+                if n <= 1 {
+                    // The LAST column is refused rather than deleted. An empty
+                    // table is not a view of anything, and there would be
+                    // nothing left to move the cursor to.
+                    self.say("the last column stays", Severity::Warn);
+                    return;
                 }
-                ('y', K::Char('y')) => {
-                    self.yanked_col = cols.get(at).cloned();
-                    if let Some(c) = &self.yanked_col {
-                        self.say(format!("yanked {c} — p to paste"), Severity::Ok);
-                    }
+                let mut now = cols.clone();
+                let gone = now.remove(at);
+                self.set_columns(pane, cols, now);
+                self.pane_col.insert(pane, at.min(n - 2));
+                self.say(format!("deleted {gone} — u to undo"), Severity::Ok);
+            }
+            ColumnOp::Yank => {
+                self.yanked_col = cols.get(at).cloned();
+                if let Some(c) = self.yanked_col.clone() {
+                    self.say(format!("yanked {c} — p to paste"), Severity::Ok);
                 }
-                // An operator followed by anything else is ABANDONED, and says
-                // so. Silently swallowing it would leave the operator thinking
-                // the second key did something.
-                _ => self.say(format!("{op} … cancelled"), Severity::Warn),
             }
-            return true;
-        }
-
-        match k.code {
-            K::Left | K::Char('h') => {
-                self.pane_col.insert(pane, at.saturating_sub(1));
-                true
-            }
-            K::Right | K::Char('l') => {
-                self.pane_col
-                    .insert(pane, (at + 1).min(n.saturating_sub(1)));
-                true
-            }
-            K::Char('d') | K::Char('y') => {
-                self.col_pending = k.code.as_char();
-                true
-            }
-            // PASTE, after the cursor or before it. The yanked column is moved,
-            // not copied: a table with one column twice has two columns that
-            // cannot be told apart, and no way to say which one to delete.
-            K::Char('p') | K::Char('P') => {
+            ColumnOp::PasteAfter | ColumnOp::PasteBefore => {
                 let Some(col) = self.yanked_col.clone() else {
                     self.say("nothing yanked", Severity::Warn);
-                    return true;
+                    return;
                 };
                 if !cols.contains(&col) {
                     self.say(format!("{col} is not a column here"), Severity::Warn);
-                    return true;
+                    return;
                 }
+                // MOVED, not copied: a table with one column twice has two
+                // columns that cannot be told apart, and no way to say which
+                // one to delete.
+                let from = cols.iter().position(|c| *c == col).expect("just checked");
                 let mut now: Vec<String> = cols.iter().filter(|c| **c != col).cloned().collect();
                 // Where the cursor is AFTER the removal — taking `at` straight
                 // would land one place too far right whenever the yanked column
                 // was left of the cursor.
-                let from = cols.iter().position(|c| *c == col).expect("just checked");
                 let mut to = at.min(now.len());
                 if from < at {
                     to = to.saturating_sub(1);
                 }
-                if k.code == K::Char('p') {
+                if op == ColumnOp::PasteAfter {
                     to = (to + 1).min(now.len());
                 }
                 now.insert(to, col.clone());
-                self.set_columns(pane, cols.to_vec(), now);
+                self.set_columns(pane, cols, now);
                 self.pane_col.insert(pane, to);
                 self.say(format!("moved {col}"), Severity::Ok);
-                true
             }
-            K::Char('u') => {
-                match self.col_undo.get_mut(&pane).and_then(Vec::pop) {
-                    Some(was) => {
-                        // NOT through `set_columns`: an undo that pushed its own
-                        // undo would make `u` alternate between two states
-                        // forever instead of walking back.
-                        let n = was.len();
-                        self.set_leaf_config(pane, &serde_json::json!({ "columns": was }));
-                        self.pane_col.insert(pane, at.min(n.saturating_sub(1)));
-                        self.say("undone", Severity::Ok);
-                    }
-                    None => self.say("nothing to undo", Severity::Warn),
+            ColumnOp::Undo => match self.col_undo.get_mut(&pane).and_then(Vec::pop) {
+                Some(was) => {
+                    // NOT through `set_columns`: an undo that pushed its own
+                    // undo would make `u` alternate between two states forever
+                    // instead of walking back.
+                    let len = was.len();
+                    self.set_leaf_config(pane, &serde_json::json!({ "columns": was }));
+                    self.pane_col.insert(pane, at.min(len.saturating_sub(1)));
+                    self.say("undone", Severity::Ok);
                 }
-                true
-            }
-            _ => false,
+                None => self.say("nothing to undo", Severity::Warn),
+            },
         }
+        self.dirty = true;
     }
 
     /// Drop the action menu on the row the cursor is on.
@@ -5341,6 +5316,24 @@ impl App {
             // that `o` should step exactly one container per press. It reads
             // well and it is wrong: the step is one level of SELECTION, and the
             // pane's own container is level zero.
+            // ─── THE WIDGET'S OWN VERBS ────────────────────────────────────
+            //
+            // Reached only from mode `widget`, which `level()` returns only
+            // while an operator has stepped in. `n` is the trie's count, so
+            // `3j` moves three rows and `2dd` is not a thing anyone has to
+            // implement separately.
+            "row-down" => self.move_row(n as isize),
+            "row-up" => self.move_row(-(n as isize)),
+            "row-first" => self.move_row(isize::MIN),
+            "row-last" => self.move_row(isize::MAX),
+            "row-actions" => self.open_row_actions(),
+            "col-left" => self.move_col(-(n as isize)),
+            "col-right" => self.move_col(n as isize),
+            "col-delete" => self.column_op(ColumnOp::Delete),
+            "col-yank" => self.column_op(ColumnOp::Yank),
+            "col-paste-after" => self.column_op(ColumnOp::PasteAfter),
+            "col-paste-before" => self.column_op(ColumnOp::PasteBefore),
+            "col-undo" => self.column_op(ColumnOp::Undo),
             "level-out" => self.focus_parent(),
             "level-in" => match self.selected {
                 Some(_) => self.focus_child(),
@@ -5573,6 +5566,8 @@ impl App {
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
         self.reconcile_entered();
+        // Read BEFORE the walk borrows `self`, like `rows_live` below.
+        let entered_pane = self.inside();
         let rows_live = matches!(
             self.input_owner(),
             Owner::None | Owner::RowMenu | Owner::RowForm
@@ -5597,6 +5592,7 @@ impl App {
             &self.pane_col,
             self.row_menu.as_ref(),
             self.topic_pick.as_ref(),
+            entered_pane,
             rows_live,
         );
         // The tiling layer first, then the floating one ON TOP of it. Drawing
@@ -11290,6 +11286,123 @@ mod tests {
         assert_eq!(app.level(), "pane", "and it stayed at rest");
     }
 
+    /// **`3j` moves three rows — counts come free from the trie.**
+    ///
+    /// The concrete payoff of making the widget's keys DATA. They were a
+    /// `match` on the key code, and a `match` cannot count: the only reason the
+    /// grid ever grew a separate half-page key was that `Ctrl-d` could be
+    /// written where `10j` could not. Rebinding and non-stale help come from
+    /// the same change.
+    #[test]
+    fn a_count_applies_to_a_widgets_own_keys() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for k in ["a", "b", "c", "d", "e", "f"] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": k}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+        let _ = frame(&mut app, 120, 20);
+        let pane = app.focused_pane().map(Tile::id).expect("a pane");
+        app.handle_key(key(KeyCode::Char('i'), false));
+
+        app.handle_key(key(KeyCode::Char('3'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(
+            app.pane_cursor.get(&pane).copied(),
+            Some(3),
+            "a count did not reach the widget's own key"
+        );
+
+        // And `G` / `g g` still work, which is what the count must not break.
+        app.handle_key(key(KeyCode::Char('G'), false));
+        assert_eq!(
+            app.pane_cursor.get(&pane).copied(),
+            Some(5),
+            "G is the last row"
+        );
+        app.handle_key(key(KeyCode::Char('g'), false));
+        app.handle_key(key(KeyCode::Char('g'), false));
+        assert_eq!(
+            app.pane_cursor.get(&pane).copied(),
+            Some(0),
+            "`g g` is the first"
+        );
+
+        // `g t` is inherited from `normal` and must still resolve INSIDE a
+        // widget — a bare `g` bound here would have eaten its first key.
+        assert_eq!(app.level(), "widget", "still inside");
+    }
+
+    /// **A bound pane says how to get into it, and stops once you are in.**
+    ///
+    /// PANE is a resting level, so bare keys move the FOCUS and not the cursor.
+    /// That is the design and it is invisible: the first thing anyone does with
+    /// a table full of rows is press `j`, watch the focus jump to the next
+    /// pane, and conclude the grid does not scroll. It was reported the moment
+    /// it was tried, which is as good a signal as a test.
+    #[test]
+    fn a_bound_pane_says_how_to_enter_it_until_you_have() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for k in ["a", "b"] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": k}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+
+        let f = frame(&mut app, 120, 20);
+        let hint = crate::console::widget::feed::enter_hint();
+        assert!(
+            f.contains(&hint),
+            "a focused pane full of rows does not say how to select one:\n{f}"
+        );
+
+        app.handle_key(key(KeyCode::Char('i'), false));
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            !f.contains(&hint),
+            "the hint is still up after stepping in, answering a question \
+             nobody is asking:\n{f}"
+        );
+    }
+
     /// **A frame drawn from INSIDE a widget must not deadlock the console.**
     ///
     /// `render` takes the bus lock once for the whole walk, and the status bar
@@ -11924,21 +12037,33 @@ mod tests {
         // one of these` — a config-file instruction for a gesture that has
         // worked since the picker was built.
         //
-        // A FRESH pane per key, bound to a live topic with two rows, because
-        // `table_key` refuses a pane with nothing in it — and refusing there is
-        // correct, so the fixture has to give it something rather than the test
-        // accepting a `false`.
+        // Resolved through the TRIE, in the widget's own mode — which is where
+        // these keys live now. They used to be a `match` and this test used to
+        // call it directly; the assertion is the same one and it is now
+        // stronger, because it goes through the thing that actually decides
+        // what a key does rather than a function that happened to agree.
+        let app = sample_app();
         for (label, chords) in chords_of("the table pane", super::super::super::widget::feed::KEYS)
         {
-            for c in chords {
-                let mut app = bound_table_pane();
+            let mut pending = super::super::super::input::trie::Pending::default();
+            let mut last = super::super::super::input::trie::Resolve::None;
+            for c in &chords {
+                last = app.keymap.resolve("widget", &mut pending, *c);
                 assert!(
-                    app.table_key(&as_event(c)),
-                    "the table pane publishes `{label}`, and pressing {} does \
-                     nothing — `feed::KEYS` names a key `table_key` never bound",
+                    !matches!(last, super::super::super::input::trie::Resolve::None),
+                    "the table publishes `{label}`, and {} resolves to nothing \
+                     in mode `widget` — a published key nothing binds",
                     c.display()
                 );
             }
+            assert!(
+                matches!(
+                    last,
+                    super::super::super::input::trie::Resolve::Action { .. }
+                ),
+                "`{label}` never completes: it leaves the trie waiting for a key \
+                 the table does not publish"
+            );
         }
     }
 

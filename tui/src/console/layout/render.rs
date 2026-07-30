@@ -168,6 +168,8 @@ pub(crate) struct Ctx<'a> {
     /// in a pane an overlay has taken the keys from says the arrows will move
     /// it, and they will not.
     menu_live: bool,
+    /// Which pane the operator has stepped INTO, if any.
+    entered: Option<u64>,
 }
 
 impl<'a> Ctx<'a> {
@@ -185,6 +187,7 @@ impl<'a> Ctx<'a> {
             menu: None,
             pick: None,
             menu_live: false,
+            entered: None,
         }
     }
 
@@ -195,12 +198,14 @@ impl<'a> Ctx<'a> {
         col: &'a std::collections::BTreeMap<u64, usize>,
         menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
         pick: Option<&'a (u64, super::super::paint::ui::Menu)>,
+        entered: Option<u64>,
         live: bool,
     ) -> Ctx<'a> {
         self.cursor = Some(cursor);
         self.col = Some(col);
         self.menu = menu;
         self.pick = pick;
+        self.entered = entered;
         self.menu_live = live;
         self
     }
@@ -605,23 +610,34 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                 // it. A pane showing the only feed on the bus is convenient; a
                 // pane showing it without saying which it is would be a pane
                 // that lies quietly the moment a second feed appears.
-                let (head, body_area) = match bound {
-                    feed::Bound::OnlyOne(_) if inner.height > 1 => {
-                        f.render_widget(
-                            Paragraph::new(Line::styled(
-                                format!("{name} — the only feed running"),
-                                theme.muted(),
-                            )),
-                            Rect::new(inner.x, inner.y, inner.width, 1),
-                        );
-                        (
-                            1,
-                            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
-                        )
+                let mut head_text = String::new();
+                if matches!(bound, feed::Bound::OnlyOne(_)) {
+                    head_text.push_str(&format!("{name} — the only feed running"));
+                }
+                // **HOW TO GET IN.** PANE is a resting level, so bare keys move
+                // the FOCUS and not the cursor — and that is invisible: the
+                // first thing anyone does with a table full of rows is press
+                // `j`, watch the focus jump to the next pane, and conclude the
+                // grid does not scroll. Reported the moment it was tried.
+                //
+                // Only while the pane has the keyboard and the operator is not
+                // already inside, because after that it answers a question
+                // nobody is asking.
+                if on_focus && cx.entered != Some(*id) {
+                    if !head_text.is_empty() {
+                        head_text.push_str(" · ");
                     }
-                    _ => (0, inner),
+                    head_text.push_str(&feed::enter_hint());
+                }
+                let body_area = if !head_text.is_empty() && inner.height > 1 {
+                    f.render_widget(
+                        Paragraph::new(Line::styled(head_text, theme.muted())),
+                        Rect::new(inner.x, inner.y, inner.width, 1),
+                    );
+                    Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
+                } else {
+                    inner
                 };
-                let _ = head;
                 // Follow the cursor: an Enter on a row below the fold must act
                 // on a row the operator can see.
                 let visible = body_area.height as usize;
