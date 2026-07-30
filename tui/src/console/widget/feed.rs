@@ -198,6 +198,7 @@ pub const KEYS: super::super::input::keys::KeyTable = &[
     ("y y", "yank the column"),
     ("p P", "paste it after / before"),
     ("u", "undo a column change"),
+    ("v", "visual select"),
 ];
 
 /// The key that ATTACHES a feed, and the sentence that offers it.

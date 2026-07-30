@@ -1032,6 +1032,11 @@ fn default_bindings() -> Vec<Binding> {
         b("widget", "p", "col-paste-after", "paste column after"),
         b("widget", "P", "col-paste-before", "paste column before"),
         b("widget", "u", "col-undo", "undo"),
+        // VISUAL — a range of rows, anchored where it started. The grid has had
+        // this since before the console drove it; it was reachable only through
+        // `Grid::handle_key`, which the console deliberately does not call, so
+        // it was unreachable in practice.
+        b("widget", "v", "visual", "visual select"),
         b("resize", "h", "shrink-width", "width −"),
         b("resize", "l", "grow-width", "width +"),
         b("resize", "j", "grow-height", "height +"),

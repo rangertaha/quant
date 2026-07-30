@@ -3636,19 +3636,29 @@ impl App {
         let Some(pane) = self.focused_pane().map(Tile::id) else {
             return;
         };
-        let Some((_, cols, _)) = self.focused_feed() else {
+        let Some((columns, rows)) = self.grid_input(pane) else {
             return;
         };
-        if cols.is_empty() {
+        // THE GRID'S column cursor, not a second one beside it — and moving it
+        // marks the column, which is what draws the selection down the grid.
+        self.grid_for(pane).move_col(by, &columns, &rows);
+        self.dirty = true;
+    }
+
+    /// Enter or leave a visual row range.
+    fn toggle_visual(&mut self) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
             return;
-        }
-        let at = self.pane_col.get(&pane).copied().unwrap_or(0);
-        let to = crate::clamped(
-            (at.min(cols.len() - 1) as isize).saturating_add(by),
-            0,
-            cols.len() as isize - 1,
-        ) as usize;
-        self.pane_col.insert(pane, to);
+        };
+        let Some((columns, rows)) = self.grid_input(pane) else {
+            return;
+        };
+        let on = {
+            let g = self.grid_for(pane);
+            g.toggle_visual(&columns, &rows);
+            g.is_visual()
+        };
+        self.say(if on { "visual" } else { "visual off" }, Severity::Info);
         self.dirty = true;
     }
 
@@ -3663,8 +3673,22 @@ impl App {
         // THE ROW THE GRID HAS THE CURSOR ON, from its FILTERED view — acting
         // on a row a filter is hiding is the bug a second cursor would cause.
         let g = self.grid_for(pane);
+        let marked = g.marked();
         let Some(key) = g.selected_key(&columns, &rows) else {
-            self.say("no rows to act on", Severity::Warn);
+            // WHICH of the three reasons it is. A grid marks one axis at a
+            // time, so with a column marked there is no selected row to act on
+            // — and "no rows to act on" would be a lie about a table full of
+            // them, leaving the operator pressing Enter at a list that never
+            // opens with nothing on screen saying why.
+            use super::super::widget::grid::Highlight;
+            self.say(
+                match marked {
+                    Highlight::Col => "a column is marked — j marks a row",
+                    Highlight::None => "nothing is marked — j marks a row",
+                    Highlight::Row => "no rows to act on",
+                },
+                Severity::Warn,
+            );
             return;
         };
         self.open_row_menu_for(pane, key);
@@ -3682,10 +3706,16 @@ impl App {
         if n == 0 {
             return;
         }
-        let at = self
-            .pane_col
-            .get(&pane)
-            .copied()
+        // WHICH COLUMN, from the grid — the same answer the mark on screen is
+        // drawn from, so what `dd` takes is what the operator can see is
+        // selected.
+        let Some((columns, _)) = self.grid_input(pane) else {
+            return;
+        };
+        let selected = self.grid_for(pane).selected_column(&columns);
+        let at = selected
+            .as_deref()
+            .and_then(|k| cols.iter().position(|c| c == k))
             .unwrap_or(0)
             .min(n.saturating_sub(1));
 
@@ -5816,6 +5846,7 @@ impl App {
             "col-paste-after" => self.column_op(ColumnOp::PasteAfter),
             "col-paste-before" => self.column_op(ColumnOp::PasteBefore),
             "col-undo" => self.column_op(ColumnOp::Undo),
+            "visual" => self.toggle_visual(),
             "level-out" => self.focus_parent(),
             "level-in" => match self.selected {
                 Some(_) => self.focus_child(),
@@ -11211,6 +11242,24 @@ mod tests {
         // `u` puts it back, in place.
         app.handle_key(key(KeyCode::Char('u'), false));
         assert_eq!(cols_of(&app, a), vec!["symbol", "px", "venue"], "undone");
+
+        // ONE AXIS IS MARKED AT A TIME. The column ops above left the mark on
+        // the COLUMN, so there is no selected row and `Enter` opens nothing —
+        // and says which of the two reasons it is, rather than claiming a table
+        // of three rows has none.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            app.row_menu.is_none(),
+            "a row menu opened while a COLUMN was marked"
+        );
+        assert!(
+            app.status().0.contains("column is marked"),
+            "and said why: {:?}",
+            app.status().0
+        );
+
+        // Marking a row again is what arms it.
+        app.handle_key(key(KeyCode::Char('k'), false));
 
         // A MENU belongs to the pane it was opened on, and does not survive the
         // focus moving away — a list on screen that takes no keys cannot even

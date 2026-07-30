@@ -1051,14 +1051,21 @@ impl Grid {
         if n == 0 {
             return;
         }
+        self.before_move(columns, rows);
         let at = self.cursor.min(n - 1);
         self.cursor = crate::clamped((at as isize).saturating_add(by), 0, n as isize - 1) as usize;
+        // The axis you MOVE is the axis that shows.
+        self.highlight = Highlight::Row;
+        self.after_move(columns, rows);
     }
 
     /// Put the cursor on the first or last VISIBLE row.
     pub fn cursor_to_end(&mut self, last: bool, columns: &[Column], rows: &[GridRow]) {
         let n = self.filtered(columns, rows).len();
+        self.before_move(columns, rows);
         self.cursor = if last { n.saturating_sub(1) } else { 0 };
+        self.highlight = Highlight::Row;
+        self.after_move(columns, rows);
     }
 
     /// Where the cursor is, clamped to what is visible.
@@ -1067,12 +1074,78 @@ impl Grid {
         self.cursor.min(n.saturating_sub(1))
     }
 
+    /// Move the COLUMN cursor, and mark the column it lands on.
+    ///
+    /// Marking is part of moving. `Highlight::Col` is what draws the cursor
+    /// down the grid, and a column cursor that moved without it would be a
+    /// selection an operator cannot see — which matters most for `dd`, where
+    /// what is about to be deleted has to be visible before the key is pressed.
+    ///
+    /// Public because the console drives this from its keymap; `handle_key` is
+    /// the grid's own `match` and the console deliberately does not use it, so
+    /// that these keys can be rebound, counted and listed.
+    pub fn move_col(&mut self, by: isize, columns: &[Column], rows: &[GridRow]) {
+        let n = self.visible_columns(columns).len();
+        if n == 0 {
+            return;
+        }
+        self.before_move(columns, rows);
+        let at = self.cur_col(n);
+        self.col = crate::clamped((at as isize).saturating_add(by), 0, n as isize - 1) as usize;
+        // In VISUAL mode the row range is the whole point, so a sideways step
+        // scrolls the columns without taking the mark off it.
+        if self.mode == Mode::Normal {
+            self.highlight = Highlight::Col;
+        }
+        self.after_move(columns, rows);
+    }
+
+    /// Which column the cursor is on, by KEY, or `None` if there are none.
+    ///
+    /// The key rather than the index, because every caller outside this type
+    /// wants to name a column in a config: an index into the visible set means
+    /// something different the moment a column is hidden.
+    pub fn selected_column(&self, columns: &[Column]) -> Option<String> {
+        let vis = self.visible_columns(columns);
+        vis.get(self.cur_col(vis.len())).map(|c| c.key.clone())
+    }
+
+    /// Enter or leave VISUAL mode — a range of rows, anchored where it started.
+    ///
+    /// Leaving drops the anchor and the mark together: an anchor left behind
+    /// would make the next `v` select from wherever the cursor was two
+    /// selections ago.
+    pub fn toggle_visual(&mut self, columns: &[Column], rows: &[GridRow]) {
+        self.before_move(columns, rows);
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+            self.anchor = None;
+        } else {
+            self.mode = Mode::Visual;
+            self.anchor = Some(self.cursor);
+            // A visual range is a range of ROWS, so entering it marks the row
+            // whatever was marked before.
+            self.highlight = Highlight::Row;
+        }
+        self.after_move(columns, rows);
+    }
+
+    /// Is a visual range open?
+    pub fn is_visual(&self) -> bool {
+        self.mode == Mode::Visual
+    }
+
+    /// Which axis is marked — so a host refusing a row action can say WHY.
+    pub fn marked(&self) -> Highlight {
+        self.highlight
+    }
+
     pub fn scroll(&mut self, up: bool, columns: &[Column], rows: &[GridRow]) -> bool {
         let n = self.filtered(columns, rows).len();
         if n == 0 {
             return false;
         }
-        self.resolve_cursor(columns, rows);
+        self.before_move(columns, rows);
         const STEP: usize = 3;
         let new = if up {
             self.cursor.saturating_sub(STEP)
@@ -1086,7 +1159,7 @@ impl Grid {
             // on the column would be a distinction the operator cannot see a
             // reason for.
             self.highlight = Highlight::Row;
-            self.remember_cursor(columns, rows);
+            self.after_move(columns, rows);
             true
         } else {
             false
@@ -1395,6 +1468,27 @@ impl Grid {
 
     /// Handle a key in the current mode.
     pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
+        self.before_move(columns, rows);
+        let ev = self.handle_key_inner(chord, columns, rows);
+        self.after_move(columns, rows);
+        ev
+    }
+
+    /// THE BOOKKEEPING EVERY CURSOR VERB OWES, WHICHEVER DOOR IT CAME IN BY.
+    ///
+    /// `handle_key` is not the only way these cursors move. The console drives
+    /// [`Grid::move_cursor`], [`Grid::cursor_to_end`], [`Grid::move_col`] and
+    /// [`Grid::toggle_visual`] straight from its keymap — deliberately, so the
+    /// keys can be rebound, counted and listed — and while this pair lived
+    /// inside `handle_key` those four skipped it entirely: `sel` was never
+    /// written, so a point landing between two keystrokes moved the selection
+    /// out from under the operator, and `top` never advanced, so the window was
+    /// re-derived from the cursor on every frame and the bar sat pinned to the
+    /// bottom line. Both are the failures `sel` and `top` exist to prevent.
+    ///
+    /// A verb that moves a cursor goes BETWEEN these two calls. Nothing else in
+    /// this file may write `cursor`, `col` or `top` directly.
+    fn before_move(&mut self, columns: &[Column], rows: &[GridRow]) {
         // Record the column count HERE — the one point every key passes through
         // while holding the columns. It used to be taken in `clamp`, which the
         // edit-mode branch returns before reaching, so it stayed 0: the editor
@@ -1402,12 +1496,15 @@ impl Grid {
         // `d` then deleted nothing while pointing at a row.
         self.last_ncols = columns.len();
         // The cursor is an identity that a refresh may have moved: put the
-        // index back on that row before the key acts on it, and record the row
-        // it lands on afterwards.
+        // index back on that row before the verb acts on it.
         self.resolve_cursor(columns, rows);
-        let ev = self.handle_key_inner(chord, columns, rows);
+    }
+
+    /// The other half of [`Grid::before_move`]: record the row landed on, and
+    /// bring the window along with it.
+    fn after_move(&mut self, columns: &[Column], rows: &[GridRow]) {
         self.remember_cursor(columns, rows);
-        ev
+        self.clamp(columns, rows);
     }
 
     fn handle_key_inner(
@@ -1552,9 +1649,6 @@ impl Grid {
         if chord.ctrl && !matches!(chord.code, KeyCode::Char('d') | KeyCode::Char('u')) {
             return GridEvent::Ignored;
         }
-        let vis = self.filtered(columns, rows);
-        let n = vis.len();
-        let vcols = self.visible_columns(columns).len();
         let page = (self.area_h.saturating_sub(1) / 2).max(1) as usize;
         // NORMAL-mode Enter opens the action menu — but only when there is
         // something to offer. With no actions configured it falls through to
@@ -1591,11 +1685,7 @@ impl Grid {
         // Visual-mode-only keys: enter/leave and submit.
         match (self.mode, chord.code) {
             (Mode::Normal, KeyCode::Char('v')) => {
-                self.mode = Mode::Visual;
-                self.anchor = Some(self.cursor);
-                // A visual range is a range of ROWS, so entering it marks the
-                // row whatever was marked before.
-                self.highlight = Highlight::Row;
+                self.toggle_visual(columns, rows);
                 return GridEvent::Consumed;
             }
             // `e` enters edit — from Normal OR directly from Visual (no need
@@ -1620,8 +1710,7 @@ impl Grid {
                 return GridEvent::Consumed;
             }
             (Mode::Visual, KeyCode::Esc) | (Mode::Visual, KeyCode::Char('v')) => {
-                self.mode = Mode::Normal;
-                self.anchor = None;
+                self.toggle_visual(columns, rows);
                 return GridEvent::Consumed;
             }
             (Mode::Visual, KeyCode::Enter) | (Mode::Visual, KeyCode::Char('y')) => {
@@ -1656,30 +1745,29 @@ impl Grid {
             }
             return GridEvent::Ignored;
         }
-        // The axis you MOVE is the axis that shows. Set once, from the motion
-        // arms below, rather than per-key: a motion added later that forgot to
-        // say which axis it moved would leave the mark on the other one.
-        let axis = match chord.code {
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('h') | KeyCode::Left => {
-                Some(Highlight::Col)
-            }
-            KeyCode::Char('j' | 'k' | 'g' | 'G')
-            | KeyCode::Down
-            | KeyCode::Up
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageDown
-            | KeyCode::PageUp => Some(Highlight::Row),
-            KeyCode::Char('d' | 'u') if chord.ctrl => Some(Highlight::Row),
-            _ => None,
-        };
+        // EVERY MOTION GOES THROUGH THE PUBLIC VERB, not through `self.cursor`.
+        //
+        // The console drives those same verbs from its keymap, so a motion
+        // written here instead would be a second implementation of it — and the
+        // two drifted: the keys marked the axis they moved and remembered the
+        // row they landed on, and the console's path did neither. The verb owns
+        // both, so a motion added later cannot forget them.
+        //
+        // The column steps MOVE from `cur_col`, not from the raw field, which
+        // is what `move_col` does. `self.col` is kept unclamped on purpose (see
+        // its doc) and is only meaningful once measured against the column set
+        // being read. Stepping from the raw value meant that after a column was
+        // hidden — leaving `self.col` past the end — the first press recomputed
+        // a value that clamped straight back to where the cursor already was,
+        // so the first left-arrow moved nothing and the operator pressed it
+        // twice.
         let consumed = match chord.code {
             KeyCode::Char('j') | KeyCode::Down if !chord.ctrl => {
-                self.cursor = (self.cursor + 1).min(n.saturating_sub(1));
+                self.move_cursor(1, columns, rows);
                 true
             }
             KeyCode::Char('k') | KeyCode::Up if !chord.ctrl => {
-                self.cursor = self.cursor.saturating_sub(1);
+                self.move_cursor(-1, columns, rows);
                 true
             }
             // A page at a time. `Ctrl-d`/`Ctrl-u` are the vim spelling and
@@ -1687,42 +1775,35 @@ impl Grid {
             // that only answered to the first would be unusable to anyone who
             // has not learned vim, in a widget whose whole job is scrolling.
             KeyCode::Char('d') if chord.ctrl => {
-                self.cursor = (self.cursor + page).min(n.saturating_sub(1));
+                self.move_cursor(page as isize, columns, rows);
                 true
             }
             KeyCode::PageDown => {
-                self.cursor = (self.cursor + page).min(n.saturating_sub(1));
+                self.move_cursor(page as isize, columns, rows);
                 true
             }
             KeyCode::Char('u') if chord.ctrl => {
-                self.cursor = self.cursor.saturating_sub(page);
+                self.move_cursor(-(page as isize), columns, rows);
                 true
             }
             KeyCode::PageUp => {
-                self.cursor = self.cursor.saturating_sub(page);
+                self.move_cursor(-(page as isize), columns, rows);
                 true
             }
             KeyCode::Char('g') | KeyCode::Home => {
-                self.cursor = 0;
+                self.cursor_to_end(false, columns, rows);
                 true
             }
             KeyCode::Char('G') | KeyCode::End => {
-                self.cursor = n.saturating_sub(1);
+                self.cursor_to_end(true, columns, rows);
                 true
             }
-            // Both MOVE from `cur_col`, not from the raw field. `self.col` is
-            // kept unclamped on purpose (see its doc) and is only meaningful
-            // once measured against the column set being read. Stepping from
-            // the raw value meant that after a column was hidden — leaving
-            // `self.col` past the end — the first press recomputed a value that
-            // clamped straight back to where the cursor already was, so the
-            // first left-arrow moved nothing and the operator pressed it twice.
             KeyCode::Char('l') | KeyCode::Right => {
-                self.col = (self.cur_col(vcols) + 1).min(vcols.saturating_sub(1));
+                self.move_col(1, columns, rows);
                 true
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.col = self.cur_col(vcols).saturating_sub(1);
+                self.move_col(-1, columns, rows);
                 true
             }
             // Search only makes sense in normal mode.
@@ -1733,15 +1814,6 @@ impl Grid {
             }
             _ => false,
         };
-        if consumed {
-            if let Some(a) = axis {
-                // In VISUAL mode the row range is the whole point, so a sideways
-                // step scrolls the columns without moving the mark off it.
-                if self.mode == Mode::Normal || a == Highlight::Row {
-                    self.highlight = a;
-                }
-            }
-        }
         self.clamp(columns, rows);
         if consumed {
             GridEvent::Consumed
@@ -2918,6 +2990,64 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "only 'name' column shows");
         assert_eq!(out[0].cells[0].text, "NAME");
+    }
+
+    /// **The verbs the CONSOLE drives keep the same books `handle_key` does.**
+    ///
+    /// The console deliberately does not call `handle_key` — the table's keys
+    /// are trie bindings, so they can be rebound, counted and listed — and it
+    /// drives `move_cursor`/`cursor_to_end`/`move_col` instead. While the
+    /// identity and window bookkeeping lived inside `handle_key`, that whole
+    /// path skipped it: `sel` was never written, so a point landing between two
+    /// keystrokes moved the selection out from under the operator, and `top`
+    /// never advanced, so the window was re-derived from the cursor on every
+    /// frame and pinned the bar to the pane's last line.
+    #[test]
+    fn the_cursor_verbs_the_console_drives_remember_the_row_and_carry_the_window() {
+        let c = cols(&["name"]);
+
+        // IDENTITY. Cursor on "c", then a row arrives ahead of it.
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let before = rows(&[("b", &["B"]), ("c", &["C"]), ("d", &["D"])]);
+        g.move_cursor(1, &c, &before);
+        assert_eq!(g.selected_key(&c, &before).as_deref(), Some("c"));
+        let after = rows(&[("a", &["A"]), ("b", &["B"]), ("c", &["C"]), ("d", &["D"])]);
+        assert_eq!(
+            g.selected_key(&c, &after).as_deref(),
+            Some("c"),
+            "the selection followed the ROW, not the index it happened to be at"
+        );
+
+        // WINDOW. Down past the end of the body, then back up: the bar walks up
+        // the pane. With `top` stuck at 0 it stays welded to the bottom line
+        // and the rows scroll under it instead.
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 12);
+        let many: Vec<GridRow> = (0..50)
+            .map(|i| GridRow {
+                key: format!("r{i:02}"),
+                cells: vec![GridCell::text(format!("r{i:02}"))],
+            })
+            .collect();
+        for _ in 0..20 {
+            g.move_cursor(1, &c, &many);
+        }
+        for _ in 0..5 {
+            g.move_cursor(-1, &c, &many);
+        }
+        let out = g.render(&c, &many);
+        let at = out
+            .iter()
+            .position(|r| r.cells[0].text.trim() == "r15")
+            .expect("the cursor row is on screen");
+        assert!(
+            at + 1 < out.len(),
+            "the cursor is welded to the last drawn row: {:?}",
+            out.iter()
+                .map(|r| r.cells[0].text.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     fn chord_key(code: KeyCode) -> Chord {
