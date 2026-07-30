@@ -6835,6 +6835,27 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
 
 #[cfg(test)]
 mod tests {
+    //! **A test that can only see a thing through frame text will, as the thing
+    //! moves, quietly start seeing nothing.**
+    //!
+    //! This module has produced that failure repeatedly, and it is silent every
+    //! time: the fixture stops creating the situation, the assertions become
+    //! true of an ordinary frame, and the test goes on passing while checking
+    //! the empty program. `a_float_never_covers_the_status_bar` pressed two
+    //! keys that had stopped opening anything and asserted a float was not on
+    //! the status bar; there was no float. It passed for as long as that was
+    //! true.
+    //!
+    //! Two rules, both cheap:
+    //!
+    //! 1. **Assert the PRECONDITION on state.** `app.floats.len() == 1`,
+    //!    `app.selected.is_some()`, `app.input_owner() == …` — something that is
+    //!    false the day the fixture stops working. Frame text is for the
+    //!    CONTENT, after the situation is known to exist.
+    //! 2. **Never `a || b` on frame text** unless both halves are specific to
+    //!    what is being checked. `f.contains("14:") || f.contains(\':\')` is
+    //!    true of any frame that drew a clock, a hint or a path — which is all
+    //!    of them.
 
     /// Give a freshly built `App` something for a `health` pane to draw.
     ///
@@ -7330,7 +7351,14 @@ mod tests {
         assert!(!f.contains(beta), "and its sibling is gone:\n{f}");
         // The status bar is outside the body and never taken away — the one row
         // that says what is going on is not what a zoom hides.
-        assert!(f.contains("14:") || f.contains(':'), "the bar stays:\n{f}");
+        // ON THE BAR ROW, and for something only the bar has. `contains(':')`
+        // was true of any frame that had drawn a clock, a hint or a path
+        // anywhere, so it survived every change to the thing it was checking.
+        let bar = f.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+        assert!(
+            bar.contains("health"),
+            "the status bar does not survive a zoom:\n{f}"
+        );
 
         // Moving focus while zoomed zooms the NEXT pane rather than dropping out.
         app.handle_key(alt(KeyCode::Char('l')));
@@ -7729,25 +7757,56 @@ mod tests {
         assert_eq!(children.len(), 2, "the old pane and the new one");
     }
 
-    /// The detached editor must never cover the status bar. The bar carries the
-    /// danger banner — a forced safety signal — and the float used to be centred
-    /// on the whole frame, so on a short terminal it sat right on top of it.
+    /// **A FLOAT never covers the status bar**, at any size the terminal can be.
+    ///
+    /// The bar carries the danger banner — a forced safety signal — and a float
+    /// centred on the whole frame sat on top of it on a short terminal.
+    ///
+    /// **This test asserted nothing for a long time.** It pressed `e` and `E`
+    /// to detach an editor that had been deleted, so no float ever opened, and
+    /// both its assertions were trivially true of an ordinary frame: the status
+    /// bar always contains the pane kind, and text from a float that does not
+    /// exist is never on screen. It passed, and it was testing the empty
+    /// program.
+    ///
+    /// That is the class the tracked-open list names: **a test that can only
+    /// see a thing through frame text will, as the thing moves, quietly start
+    /// seeing nothing.** The fix is the one that class needs — assert the
+    /// PRECONDITION on state, so the test fails loudly the day its fixture
+    /// stops producing the situation it exists to check, and keep frame text
+    /// for the content only.
     #[test]
-    fn a_floating_editor_never_covers_the_status_bar() {
+    fn a_float_never_covers_the_status_bar() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('e'), false));
-        app.handle_key(key(KeyCode::Char('E'), false)); // detach
-        for (w, h) in [(80, 24), (60, 14), (46, 12), (40, 10)] {
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 80, 24);
+        app.run_action_for_test("float-toggle");
+
+        // THE PRECONDITION, on state. Without this the loop below is a loop
+        // over an ordinary tiled frame, which is exactly how it died before.
+        assert_eq!(
+            app.floats.len(),
+            1,
+            "the fixture did not float anything, so the rest tests nothing"
+        );
+
+        for (w, h) in [(80, 24), (60, 14), (46, 12), (40, 10), (20, 6)] {
             let f = frame(&mut app, w, h);
             let last = f.lines().rfind(|l| !l.trim().is_empty());
             let bar = last.unwrap_or("");
+            assert!(!bar.is_empty(), "the status bar is gone at {w}x{h}:\n{f}");
+            // The float is drawn with a FRAME, and its frame is what would land
+            // on the bar. A box-drawing character on the bottom row means it
+            // did — checked on the row itself rather than on the whole frame,
+            // because the float legitimately draws box characters elsewhere.
+            assert!(
+                !bar.contains('\u{2502}') && !bar.contains('\u{2514}') && !bar.contains('\u{2500}'),
+                "a float's frame landed on the status bar at {w}x{h}:\n{f}"
+            );
+            // And the bar still says what it always says.
             assert!(
                 bar.contains("health") || bar.contains(':'),
-                "the status bar survives at {w}x{h}: {f}"
-            );
-            assert!(
-                !bar.contains("config"),
-                "the float did not land on it at {w}x{h}: {f}"
+                "the status bar lost its content at {w}x{h}:\n{f}"
             );
         }
     }
@@ -9605,7 +9664,13 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
         app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
         app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
-                                                 // The frame is drawn while the selection is live.
+                                                 // THE PRECONDITION, on state: without a live selection the frame below
+                                                 // is an ordinary one and everything after it is vacuous.
+        assert!(
+            app.selected.is_some(),
+            "the fixture did not select a container, so the rest tests nothing"
+        );
+        // The frame is drawn while the selection is live.
         let live = frame(&mut app, 100, 20);
         assert!(
             live.contains('╔') || live.contains('║'),
