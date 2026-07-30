@@ -7252,8 +7252,16 @@ pub async fn run(url: Option<&str>, profile: Option<&str>, dev: bool) -> Result<
         ));
     }
     if dev {
+        // A bundled service the operator has ALSO registered is already
+        // running by now — `start` refuses the second one, and the reason
+        // reaches the first frame's health list rather than nowhere.
         for (name, entry) in dev_services() {
-            manager.start(&name, &entry);
+            if let Err(why) = manager.start(&name, &entry) {
+                app.startup_health.push((
+                    "node".into(),
+                    super::super::paint::row::Health::Degraded(format!("{name}: {why}")),
+                ));
+            }
         }
     }
 

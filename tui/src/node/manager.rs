@@ -176,7 +176,9 @@ impl Status {
 /// A node that is not running is simply absent from the map, so delivering to
 /// one FAILS WITH A REASON instead of blocking on a pipe nobody reads.
 #[derive(Debug, Clone, Default)]
-pub struct Inboxes(Arc<Mutex<std::collections::BTreeMap<String, std::process::ChildStdin>>>);
+pub struct Inboxes(
+    Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<std::process::ChildStdin>>>>>,
+);
 
 impl Inboxes {
     pub fn new() -> Inboxes {
@@ -188,14 +190,27 @@ impl Inboxes {
     /// FLUSHED per line, for the same reason a node flushes its own output: a
     /// control line sitting in a block buffer is an action that looks taken and
     /// has not been.
+    /// THE MAP LOCK IS NEVER HELD ACROSS THE WRITE. A node that does not read
+    /// its stdin fills the pipe buffer and the write BLOCKS; holding the map
+    /// lock through that stalls every other caller — a supervisor thread
+    /// parking a newly spawned node's stdin, another node's action, the
+    /// `has` this console asks before it offers one. The handle is taken out
+    /// under the map lock, cloned, and written to under its OWN lock, so a
+    /// stuck node blocks only itself.
     pub fn send(&self, node: &str, line: &serde_json::Value) -> Result<(), String> {
-        let mut g = self
-            .0
+        let pipe = {
+            let g = self
+                .0
+                .lock()
+                .map_err(|_| "the inbox lock is poisoned".to_string())?;
+            Arc::clone(
+                g.get(node)
+                    .ok_or_else(|| format!("`{node}` is not running"))?,
+            )
+        };
+        let mut w = pipe
             .lock()
-            .map_err(|_| "the inbox lock is poisoned".to_string())?;
-        let w = g
-            .get_mut(node)
-            .ok_or_else(|| format!("`{node}` is not running"))?;
+            .map_err(|_| format!("`{node}`'s pipe is poisoned"))?;
         // A closed pipe means the node died between the menu opening and the
         // action being chosen. Saying so beats a silent no-op.
         writeln!(w, "{line}")
@@ -210,7 +225,7 @@ impl Inboxes {
 
     fn park(&self, node: &str, w: std::process::ChildStdin) {
         if let Ok(mut g) = self.0.lock() {
-            g.insert(node.to_string(), w);
+            g.insert(node.to_string(), Arc::new(Mutex::new(w)));
         }
     }
 
@@ -276,10 +291,10 @@ impl Manager {
         let mut said = Vec::new();
         for (name, entry) in super::registry::all() {
             match entry {
-                Ok(e) if e.enabled => {
-                    self.start(&name, &e);
-                    said.push(format!("{name}: started"));
-                }
+                Ok(e) if e.enabled => match self.start(&name, &e) {
+                    Ok(()) => said.push(format!("{name}: started")),
+                    Err(why) => said.push(format!("{name}: {why}")),
+                },
                 Ok(_) => {}
                 Err(why) => said.push(format!("{name}: {why}")),
             }
@@ -287,12 +302,24 @@ impl Manager {
         said
     }
 
-    /// Start one node under its own thread.
+    /// Start one node under its own thread. **`Err` says why it did not.**
     ///
     /// Returns immediately. Everything after this — spawning, reading, decoding,
     /// restarting — happens off the render thread, which is the invariant this
     /// whole module exists to keep.
-    pub fn start(&mut self, name: &str, entry: &Entry) {
+    ///
+    /// ONE PROCESS PER NAME, refused here rather than left to the callers to
+    /// remember. [`Inboxes`] is keyed by name, so a second start of the same
+    /// node overwrites the first's stdin: two processes publish onto the same
+    /// topics — doubling every series — while a chosen row action reaches only
+    /// the second, and stopping the node kills one of them. Reachable today
+    /// with `quantui --dev` on a machine where a bundled service is also
+    /// registered and enabled: `start_enabled` starts it, then the `--dev` list
+    /// starts it again.
+    pub fn start(&mut self, name: &str, entry: &Entry) -> Result<(), String> {
+        if self.nodes.iter().any(|n| n.name == name) {
+            return Err(format!("`{name}` is already running"));
+        }
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
@@ -329,6 +356,7 @@ impl Manager {
             child,
             thread,
         });
+        Ok(())
     }
 
     /// Every node's name, kind and status — what the `tasks` view draws.
@@ -756,6 +784,36 @@ mod tests {
         }
     }
 
+    /// **ONE PROCESS PER NAME.** A second start is refused, not aliased.
+    ///
+    /// `Inboxes` is keyed by name: started twice, the second process's stdin
+    /// overwrote the first's, so a chosen row action reached one process while
+    /// the other kept publishing the same series onto the bus and `stop` killed
+    /// only one of them. Reachable with `quantui --dev` on a machine where a
+    /// bundled service is also registered and enabled.
+    #[test]
+    fn a_node_already_running_is_not_started_a_second_time() {
+        let mut m = manager();
+        let e = sh("while true; do sleep 1; done", Kind::Service);
+        assert!(m.start("s", &e).is_ok(), "the first start");
+        let again = m.start("s", &e);
+        assert!(
+            again.as_ref().is_err_and(|why| why.contains("already")),
+            "the second start was allowed: {again:?}"
+        );
+        assert_eq!(m.statuses().len(), 1, "one supervised node, not two");
+        // Wait for the child to EXIST before stopping: stopping reaches the
+        // PROCESS, and a thread still between spawns has none to kill.
+        assert!(
+            eventually(|| m
+                .statuses()
+                .first()
+                .is_some_and(|(.., s)| s.state == State::Running)),
+            "never started"
+        );
+        m.shutdown();
+    }
+
     /// Wait for `f`, or give up. Returns whether it came true.
     ///
     /// Polled rather than slept-then-asserted: a fixed sleep is either flaky on
@@ -784,7 +842,7 @@ mod tests {
     fn what_a_node_writes_lands_on_the_bus() {
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        m.start(
+        let _ = m.start(
             "t",
             &sh(
                 &format!(
@@ -819,7 +877,7 @@ mod tests {
     fn noise_is_counted_and_never_fatal() {
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        m.start(
+        let _ = m.start(
             "t",
             &sh(
                 &format!(
@@ -851,7 +909,7 @@ mod tests {
     #[test]
     fn a_point_before_any_schema_is_rejected_with_a_reason() {
         let mut m = manager();
-        m.start(
+        let _ = m.start(
             "t",
             &sh(
                 r#"echo '{"event":"tick","data":{"tags":{"k":"a"},"fields":{"v":1},"time":1}}'"#,
@@ -881,7 +939,7 @@ mod tests {
     #[test]
     fn exiting_means_done_for_a_task_and_a_fault_for_a_service() {
         let mut task = manager();
-        task.start("t", &sh("exit 0", Kind::Task));
+        let _ = task.start("t", &sh("exit 0", Kind::Task));
         assert!(
             eventually(|| matches!(
                 task.statuses().first().map(|(.., s)| s.state.clone()),
@@ -892,7 +950,7 @@ mod tests {
         );
 
         let mut svc = manager();
-        svc.start("s", &sh("exit 1", Kind::Service));
+        let _ = svc.start("s", &sh("exit 1", Kind::Service));
         assert!(
             eventually(|| svc
                 .statuses()
@@ -908,7 +966,7 @@ mod tests {
     #[test]
     fn a_command_that_does_not_exist_says_so() {
         let mut m = manager();
-        m.start(
+        let _ = m.start(
             "t",
             &Entry {
                 kind: Kind::Task,
@@ -942,7 +1000,7 @@ mod tests {
     #[test]
     fn shutdown_stops_an_endless_service() {
         let mut m = manager();
-        m.start("s", &sh("while true; do sleep 1; done", Kind::Service));
+        let _ = m.start("s", &sh("while true; do sleep 1; done", Kind::Service));
         assert!(
             eventually(|| m
                 .statuses()
@@ -958,7 +1016,7 @@ mod tests {
     #[test]
     fn stderr_becomes_the_nodes_log_and_stays_bounded() {
         let mut m = manager();
-        m.start(
+        let _ = m.start(
             "t",
             &sh(
                 &format!(
@@ -1029,7 +1087,7 @@ mod tests {
             };
             let mut m = manager();
             let bus = Arc::clone(m.bus());
-            m.start(
+            let _ = m.start(
                 stem,
                 &Entry {
                     kind: Kind::Service,
@@ -1103,7 +1161,7 @@ mod tests {
             // A SERVICE, so it stays up: the point is four things running at
             // the same time, not four that have each already finished.
             script.push_str("; while true; do sleep 1; done");
-            m.start(&format!("n{i}"), &sh(&script, Kind::Service));
+            let _ = m.start(&format!("n{i}"), &sh(&script, Kind::Service));
         }
 
         let landed = eventually(|| {
@@ -1158,7 +1216,7 @@ mod tests {
             };
             let mut m = manager();
             let bus = Arc::clone(m.bus());
-            m.start(
+            let _ = m.start(
                 stem,
                 &Entry {
                     kind: Kind::Service,
@@ -1235,7 +1293,7 @@ mod tests {
         "#;
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        m.start(
+        let _ = m.start(
             "echo",
             &Entry {
                 kind: Kind::Service,
@@ -1299,7 +1357,7 @@ mod tests {
         "#;
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        m.start(
+        let _ = m.start(
             "restarter",
             &Entry {
                 kind: Kind::Service,
