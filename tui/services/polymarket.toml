@@ -1,0 +1,46 @@
+# Live Polymarket order books, over the public CLOB websocket.
+#
+# The name is the FILE STEM: this is `polymarket`. See docs/planning/task-manager.md.
+
+kind  = "service"                 # runs until stopped; a "task" would exit
+cmd   = ["python3", "polymarket.py"]
+cwd   = "."                       # relative to this file's directory
+group = "venues"                  # parallelism lane
+
+# Nothing. It is a source, not a sink — it answers to its ACTIONS (declared in
+# the script's own manifest, on the wire) rather than to console events.
+on = []
+
+pipe_to = []
+after   = []
+
+# Standard library only, so there is nothing to install and nothing to go stale.
+env = { PYTHONUNBUFFERED = "1" }
+env_from = []
+
+# --- what an operator can do to it while it runs ---------------------------
+#
+# These are declared on the WIRE too, in the script's `schema` line, which is
+# what the console actually reads — a node says for itself what can be done to
+# it. They are repeated here because this file is the reference shape the task
+# manager will read when its DAG half is built.
+
+[[action]]
+id      = "pause"
+label   = "Pause"
+command = "pause"
+
+[[action]]
+id      = "resume"
+label   = "Resume"
+command = "resume"
+
+[[action]]
+id      = "watch"
+label   = "Watch"
+command = "watch"          # `watch 12` — the top N markets by volume
+
+[[action]]
+id      = "status"
+label   = "Status"
+command = "status"

@@ -7,11 +7,11 @@ disagreeing with its own identity.
 
 See [docs/planning/task-manager.md](../docs/planning/task-manager.md) for the
 process model and [docs/planning/console-plugins.md](../docs/planning/console-plugins.md)
-for the wire these will eventually speak — and read
-[§Where this diverges from the plan](#where-this-diverges-from-the-plan) before
-treating anything below as the specified format. **Neither the manager nor the
-bus is built yet** — these files are the reference shape they will read, and
-`gen.py` runs perfectly well on its own in the meantime:
+for the wire these speak. **The manager and the bus are built**: a registered,
+enabled node is started by the console, its points land on the bus, and a
+`table` pane draws them. These `.toml` files are still the reference shape for
+the manager's unbuilt DAG half — it reads `<config>/console/nodes/` today — and
+every script also runs perfectly well on its own:
 
 ```sh
 python3 services/gen.py --count 1000 --seed 7 --rate 50 | head
@@ -99,7 +99,95 @@ Two details worth knowing, both of which exist to catch a real bug:
 | Follow one asset | `asset BTC`, `asset all` | narrow the wire |
 | Status | `status` | count, rate, seed, filters — to stderr |
 
-### The contract
+### `polymarket` — live prediction-market books, PUSHED
+
+Real order books from Polymarket's public CLOB websocket. No key, no signing, no
+account: a client subscribes by `token_id` and receives a full `book` snapshot
+per token followed by incremental `price_change` updates.
+
+```sh
+python3 services/polymarket.py                 # top markets by volume
+python3 services/polymarket.py --markets 12
+python3 services/polymarket.py --slug will-x-happen
+python3 services/polymarket.py --once          # one book each, then exit
+```
+
+Polymarket quotes each outcome directly as a probability — `"0.52"` is 52% —
+so there is no conversion to do and none is done. Prices are carried as exact
+decimal strings.
+
+The socket knows only token ids. The question, the outcome name and the slug
+come from the Gamma REST API once at startup and are attached as TAGS, because a
+feed of anonymous 78-digit integers is data nobody can read. Gamma is also the
+only way to rank by volume, which is what stops a default run pointing at four
+dormant markets — indistinguishable, on screen, from a feed that is broken.
+
+| Action | Line | What it does |
+|---|---|---|
+| Pause / Resume | `pause`, `resume` | stop and start emitting |
+| Watch | `watch 12` | re-subscribe to the top N markets by volume |
+| Status | `status` | tokens, updates, filters — to stderr |
+
+## `kalshi` — live prediction-market quotes, POLLED
+
+The top markets by volume on the CFTC-regulated exchange, with quotes, sizes,
+volume and open interest, refreshed on a clock.
+
+```sh
+python3 services/kalshi.py                     # top 20 by volume, every 2s
+python3 services/kalshi.py --markets 40 --rate 1
+python3 services/kalshi.py --series KXBTC
+python3 services/kalshi.py --once
+```
+
+**It polls because Kalshi's websocket requires credentials.** An unauthenticated
+handshake to `wss://api.elections.kalshi.com/trade-api/ws/v2` is answered `401
+Unauthorized`; it wants an API key id and an RSA-signed request, which is neither
+keyless nor standard-library. That is a property of the venue, not a shortcut,
+and it is written down because the two services sit side by side and the
+difference would otherwise read as one of them being unfinished. Supplying keys
+is the upgrade, and the point shape does not change — a poll and a push produce
+the same points.
+
+One request per tick however many markets are watched: `/markets?tickers=a,b,c`
+takes them all at once.
+
+Two things worth knowing, both of which cost real time to find:
+
+- **The field names moved.** `yes_bid` is now `yes_bid_dollars`, `volume` is
+  `volume_fp`. Reading the old names returns `None` for every market, which
+  looks exactly like an exchange with no quotes on it.
+- **Volume alone is the wrong filter.** Kalshi lists thousands of open markets
+  and most are auto-generated multi-game combinations that accumulate volume
+  while quoting `0.0000`/`1.0000` with an empty book. `discover` requires a real
+  two-sided quote and falls back to volume only when nothing has one — saying so
+  on stderr, because "the exchange is quiet" and "this feed is broken" must not
+  look the same.
+
+Kalshi contracts settle at $1, so a price in dollars IS the probability. Both
+venues therefore emit probabilities in the same units and are directly
+comparable in one pane.
+
+| Action | Line | What it does |
+|---|---|---|
+| Pause / Resume | `pause`, `resume` | stop and start polling |
+| Rate | `rate 5` | seconds between polls, floored at 0.5 |
+| Watch | `watch 40` | the top N markets by volume |
+| Status | `status` | markets, polls, points, interval — to stderr |
+
+## `_net` and `_wire` — the shared halves
+
+`_wire.py` is the stdio contract (see below) and `_net.py` is HTTP plus a small
+RFC 6455 websocket client. Both venues need those and the directory forbids
+`pip install`, so they live once beside the scripts rather than being copied
+into each.
+
+`_net` also carries the browser user agent. Both venues sit behind a CDN that
+answers Python's default `python-urllib/3.x` with `403 Forbidden` — the first
+thing a new venue script gets wrong, and indistinguishable from the endpoint
+being down.
+
+## The contract
 
 - **stdout** is data, one JSON object per line, flushed per line. Nothing else
   is ever written there — a stray sentence in stdout corrupts a row.

@@ -699,6 +699,75 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     f.render_widget(body, inner);
 }
 
+#[cfg(test)]
+mod width_tests {
+    use super::super::super::paint::row::{Cell, Row};
+    use super::*;
+
+    fn drawn(rows: Vec<Row>, w: u16, h: u16) -> String {
+        let theme = super::super::super::paint::theme::Theme::dark();
+        let mut t =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+        t.draw(|f| render_rows(f, Rect::new(0, 0, w, h), &rows, &theme, 0, true))
+            .expect("draw");
+        let b = t.backend().buffer().clone();
+        (0..b.area.height)
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// **One enormous cell must not starve every other column.**
+    ///
+    /// A column is as wide as its widest visible cell, which is right until one
+    /// cell is a 59-character Kalshi ticker: the table then drew one column of
+    /// identifiers and pushed every price off the pane. Capped at a share of
+    /// the width, and MARKED where it cuts.
+    #[test]
+    fn a_very_wide_column_is_capped_so_the_others_still_draw() {
+        let huge = "KXMVESPORTSMULTIGAMEEXTENDED-S20260445AFCF5D1-22C35EEC916";
+        let rows = vec![
+            Row {
+                key: "h".into(),
+                cells: vec![Cell::text("TICKER"), Cell::text("BID"), Cell::text("ASK")],
+            },
+            Row {
+                key: "a".into(),
+                cells: vec![Cell::text(huge), Cell::num("0.42"), Cell::num("0.44")],
+            },
+        ];
+        let out = drawn(rows, 60, 4);
+        assert!(
+            out.contains("0.42") && out.contains("0.44"),
+            "the price columns were starved by the ticker:\n{out}"
+        );
+        assert!(
+            out.contains('\u{2026}'),
+            "the cut was not marked, so the value reads as complete:\n{out}"
+        );
+        assert!(
+            !out.contains(huge),
+            "the whole ticker drew anyway, so nothing was capped:\n{out}"
+        );
+    }
+
+    /// A cell that fits is untouched — the cap is a ceiling, not a width.
+    #[test]
+    fn a_column_that_fits_is_not_cut() {
+        let rows = vec![Row {
+            key: "a".into(),
+            cells: vec![Cell::text("AAPL"), Cell::num("184.90")],
+        }];
+        let out = drawn(rows, 60, 3);
+        assert!(out.contains("AAPL") && out.contains("184.90"), "{out}");
+        assert!(!out.contains('\u{2026}'), "nothing needed cutting:\n{out}");
+    }
+}
+
 /// Map a semantic cell tone to a concrete style.
 ///
 /// `live` is whether this pane holds the keyboard, and it changes exactly one
@@ -968,6 +1037,15 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
     let rows: &[Row] = &rows[top.min(rows.len())..];
     let rows: &[Row] = &rows[..visible.min(rows.len())];
     let ncols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    // **NO COLUMN MAY STARVE THE REST.** A column is as wide as its widest
+    // visible cell, which is right until one cell is enormous: a Kalshi ticker
+    // runs to 59 characters and pushed every price off the pane, so the table
+    // drew one column of identifiers and nothing an operator was looking for.
+    //
+    // A share of the pane rather than a fixed number, because the right cap on
+    // a 200-column monitor is not the right cap in a split — and never less
+    // than 8, or a narrow pane would truncate everything to nothing.
+    let cap = ((area.width as usize) / 3).max(8);
     let widths: Vec<usize> = (0..ncols)
         .map(|c| {
             rows.iter()
@@ -975,6 +1053,7 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
                 .map(|cell| super::super::paint::text::cols(&cell.text))
                 .max()
                 .unwrap_or(0)
+                .min(cap)
         })
         .collect();
     let mut lines = Vec::new();
@@ -994,10 +1073,14 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
                 used += 1;
             }
             let w = widths[c];
+            // Cut to the column's width before padding, and MARKED when cut —
+            // `pad` only ever widens, so a cell longer than its column would
+            // otherwise draw straight through the one beside it.
+            let text = super::super::paint::text::truncate(&cell.text, w);
             // Padded by COLUMNS. `{:>w$}` pads by characters, so a wide cell
             // was given its own width back and then drew past it — every
             // column to the right of a CJK one shifted.
-            let text = super::super::paint::text::pad(&cell.text, w, cell.align == Align::Right);
+            let text = super::super::paint::text::pad(&text, w, cell.align == Align::Right);
             used += super::super::paint::text::cols(&text);
             spans.push(Span::styled(text, tone_style(theme, cell.tone, live)));
         }
