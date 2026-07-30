@@ -25,10 +25,29 @@ use serde::{Deserialize, Serialize};
 /// lifetime plumbing an override would otherwise need.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// The page ground — deep navy, painted under every frame.
+    /// **ELEVATION, level 0** — the page ground, deep navy, painted under every
+    /// frame.
+    ///
+    /// Also the RECESSED ground: an input well inside a panel is painted back
+    /// down to this, because the surface you type into being darker than the
+    /// surface around it is how every terminal form marks a field.
     pub bg: Color,
-    /// Panels sit slightly lifted off the ground.
+    /// **ELEVATION, level 1** — a floating surface: a modal, the status bar,
+    /// the which-key drawer, the help page, the finder, the picker.
+    ///
+    /// `modal_frame` paints it once for all of them, which is why they agree.
     pub panel: Color,
+    /// **ELEVATION, level 2** — a surface floating above a level-1 one.
+    ///
+    /// Only dropped lists, today: a menu over a pane, and the config editor's
+    /// source picker, which floats over the modal it belongs to. That second
+    /// case is why this exists — drawn in `panel` it was the modal's own ground
+    /// with different words in it, and nothing said where the list began.
+    ///
+    /// The three grounds must be VISIBLY apart or the scale does nothing.
+    /// `panel` was four points of blue off `bg` and the effect was exactly that:
+    /// a dropdown over a dense table read as the table.
+    pub overlay: Color,
     pub text: Color,
     pub muted: Color,
     /// The one accent: focus borders, selection, active tab, anything "live".
@@ -94,8 +113,12 @@ impl Theme {
     /// The default palette — the navy terminal.
     pub fn dark() -> Self {
         Theme {
+            // The elevation scale. Each step is a clear lift on the same navy
+            // hue — enough to read as a separate surface at a glance, not so
+            // much that a modal looks like a different application.
             bg: Color::Rgb(9, 14, 24),
-            panel: Color::Rgb(13, 21, 36),
+            panel: Color::Rgb(20, 30, 50),
+            overlay: Color::Rgb(31, 45, 71),
             text: Color::Rgb(214, 225, 240),
             muted: Color::Rgb(106, 126, 158),
             accent: Color::Rgb(86, 170, 255),
@@ -116,7 +139,22 @@ impl Theme {
         Style::default().bg(self.bg).fg(self.text)
     }
 
-    /// A panel's interior.
+    /// **Level 2** — a surface floating above a panel. See [`Theme::overlay`].
+    pub fn overlay(&self) -> Style {
+        Style::default().bg(self.overlay).fg(self.text)
+    }
+
+    /// **Level 0, used as a WELL** — the recessed ground for something you type
+    /// into, inside a level-1 or level-2 surface.
+    ///
+    /// Named rather than spelled `bg` at each site so the intent is legible:
+    /// three call sites paint an input well and each one read as "paint this
+    /// the page colour", which is true and says nothing about why.
+    pub fn well(&self) -> Style {
+        Style::default().bg(self.bg).fg(self.text)
+    }
+
+    /// **Level 1** — a panel's interior.
     pub fn panel(&self) -> Style {
         Style::default().bg(self.panel).fg(self.text)
     }
@@ -252,6 +290,7 @@ impl Theme {
 pub struct Overlay {
     bg: Option<String>,
     panel: Option<String>,
+    overlay: Option<String>,
     text: Option<String>,
     muted: Option<String>,
     accent: Option<String>,
@@ -392,6 +431,7 @@ impl Overlay {
             };
         set(&mut base.bg, self.bg, "bg", &mut problems);
         set(&mut base.panel, self.panel, "panel", &mut problems);
+        set(&mut base.overlay, self.overlay, "overlay", &mut problems);
         set(&mut base.text, self.text, "text", &mut problems);
         set(&mut base.muted, self.muted, "muted", &mut problems);
         set(&mut base.accent, self.accent, "accent", &mut problems);
@@ -547,6 +587,54 @@ pub enum Severity {
 
 #[cfg(test)]
 mod tests {
+
+    /// **The three grounds are VISIBLY apart.**
+    ///
+    /// The scale is page → panel → overlay, and it only does anything if the
+    /// steps can be seen. `panel` shipped four points of blue off `bg`, which
+    /// is invisible on a real terminal: a dropdown over a dense table read as
+    /// the table, and a source picker over a modal read as the modal.
+    ///
+    /// Asserted as a MINIMUM PERCEIVED step rather than "not equal", because
+    /// not-equal is what the broken palette already satisfied. Luminance is the
+    /// usual Rec. 601 weighting — the eye is far more sensitive to green than
+    /// to blue, and lifting a navy ground by blue alone is exactly the mistake
+    /// that produced the invisible step.
+    #[test]
+    fn the_elevation_scale_is_visible_at_every_step() {
+        fn lum(c: Color) -> f64 {
+            let Color::Rgb(r, g, b) = c else {
+                panic!("the built-in palette is truecolor");
+            };
+            0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
+        }
+        let t = Theme::dark();
+        let (page, panel, over) = (lum(t.bg), lum(t.panel), lum(t.overlay));
+        // Each step at least this much brighter. Eight is about where a lift
+        // stops being "is that a different colour?" on a laptop panel.
+        const STEP: f64 = 8.0;
+        assert!(
+            panel - page >= STEP,
+            "panel is not visibly lifted off the page: {page:.1} -> {panel:.1}"
+        );
+        assert!(
+            over - panel >= STEP,
+            "an overlay is not visibly lifted off a panel: {panel:.1} -> {over:.1}"
+        );
+        // And the order is the order — a scale that inverted would put a modal
+        // below the page it floats over.
+        assert!(page < panel && panel < over, "the scale is out of order");
+    }
+
+    /// A well is the PAGE ground, so something you type into is darker than the
+    /// surface around it — level 1 and level 2 both.
+    #[test]
+    fn an_input_well_is_recessed_below_whatever_holds_it() {
+        let t = Theme::dark();
+        assert_eq!(t.well().bg, Some(t.bg));
+        assert_ne!(t.well().bg, t.panel().bg);
+        assert_ne!(t.well().bg, t.overlay().bg);
+    }
 
     /// The grip is a token an operator can set, and a bad one is REFUSED rather
     /// than drawn.

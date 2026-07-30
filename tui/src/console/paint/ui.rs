@@ -1058,7 +1058,10 @@ pub fn dropdown(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme.border(true))
-        .style(theme.panel());
+        // ELEVATION 2. A dropped list floats above whatever opened it, and one
+        // of its two callers opens over a MODAL — drawn in `panel` it was that
+        // modal's own ground with different words in it.
+        .style(theme.overlay());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1079,11 +1082,7 @@ pub fn dropdown(
 
     for (row, idx) in (top..options.len()).take(rows).enumerate() {
         let on = idx == sel;
-        let base = if on {
-            theme.cursor()
-        } else {
-            Style::default().bg(theme.panel).fg(theme.text)
-        };
+        let base = if on { theme.cursor() } else { theme.overlay() };
         let detail = details.get(idx).map(String::as_str).unwrap_or("");
         // COLUMNS, not characters: an option is operator text and a wide one
         // padded by characters overruns the box.

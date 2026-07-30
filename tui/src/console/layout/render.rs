@@ -873,7 +873,7 @@ fn render_action_form(
         }
         let well = Rect::new(well_x, y, well_w, 1);
         // The inset ground, and an accent underline-by-colour when it is live.
-        super::super::paint::ui::clear_to(f, well, Style::default().bg(theme.bg));
+        super::super::paint::ui::clear_to(f, well, theme.well());
         let value = if on {
             format!(" {}\u{258c}", field.shown())
         } else {
@@ -883,9 +883,9 @@ fn render_action_form(
             Paragraph::new(Line::from(Span::styled(
                 super::super::paint::text::truncate(&value, well_w as usize),
                 if on {
-                    Style::default().fg(theme.accent).bg(theme.bg)
+                    theme.well().fg(theme.accent)
                 } else {
-                    Style::default().fg(theme.text).bg(theme.bg)
+                    theme.well()
                 },
             ))),
             well,

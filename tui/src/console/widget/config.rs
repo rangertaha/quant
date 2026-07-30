@@ -1230,7 +1230,7 @@ fn render_editor(
     // does not feel like an input box". Painting it in the PAGE ground instead
     // makes it read as inset, which is how every terminal form marks an input
     // well: the surface you type into is darker than the surface around it.
-    super::super::paint::ui::clear_to(f, area, Style::default().bg(theme.bg));
+    super::super::paint::ui::clear_to(f, area, theme.well());
     // **While the box is OPEN, the live editor owns these rows.** The app draws
     // over this exact rect afterwards, and that editor paints only its own spans
     // — it does not blank the row first. So drawing the text here too left
