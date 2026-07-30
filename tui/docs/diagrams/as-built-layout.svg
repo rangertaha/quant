@@ -61,7 +61,7 @@
   <rect class="frame" x="0.5" y="0.5" width="1199" height="779"/>
 
   <text class="t-title" x="28" y="28">Console layout, AS BUILT — an i3 tree of splits and leaves, with the state keyed to the leaves</text>
-  <text class="t-sub"   x="28" y="46">src/console/layout/{tile,tiling,persist,render}.rs · src/console/widget/kind.rs</text>
+  <text class="t-sub"   x="28" y="46">src/console/layout/{tile,tiling,persist,render}.rs · src/console/widget/kind.rs · &lt;config&gt;/console/widgets.toml</text>
 
   <!-- ================= 1 · the tree ================= -->
   <text class="t-sect" x="24" y="76">1 · THE TREE — PURE DATA, EVERY LAYOUT OPERATION IS A METHOD ON IT</text>
@@ -110,9 +110,9 @@
   <text class="t-note" x="34" y="434">Children carry weights that always renormalise to 1, so a</text>
   <text class="t-note" x="34" y="446">resize cannot leave the tree unable to fill its area.</text>
   <text class="t-note" x="34" y="464">A leaf is a `WidgetSpec`: a KIND string plus a config map.</text>
-  <text class="t-note" x="34" y="476">kind.rs is the only place the placeable kinds are listed —</text>
-  <text class="t-note" x="34" y="488">the picker, the finder, `:` commands and the renderer's</text>
-  <text class="t-note" x="34" y="500">"no producer" message all read that one array.</text>
+  <text class="t-note" x="34" y="476">The placeable kinds come from widgets.toml, resolved to a</text>
+  <text class="t-note" x="34" y="488">closed set of RENDERERS — so an operator names and orders</text>
+  <text class="t-note" x="34" y="500">the catalogue, and only code decides how one draws.</text>
 
   <rect class="disk" x="24" y="530" width="284" height="140" rx="6"/>
   <text class="t-box"  x="34" y="550">tree.json — the layout file</text>
@@ -157,9 +157,8 @@
   <rect class="data" x="336" y="86" width="296" height="180" rx="6"/>
   <text class="t-box"   x="346" y="106">App maps, every one keyed by pane id</text>
   <text class="t-mono8" x="346" y="126">grids        the Grid — cursor, filters, columns</text>
-  <text class="t-mono8" x="346" y="140">configs      an open config editor's state</text>
+  <text class="t-mono8" x="346" y="140">col_undo     bounded column-order history</text>
   <text class="t-mono8" x="346" y="154">pane_scroll  for widgets with no Grid</text>
-  <text class="t-mono8" x="346" y="168">col_undo     bounded column-order history</text>
   <text class="t-note"  x="346" y="188">Ids come from a monotonic counter and are NEVER reused,</text>
   <text class="t-note"  x="346" y="200">so an entry left behind by a closed pane is a leak that</text>
   <text class="t-note"  x="346" y="212">nothing would ever look at or remove — in a process this</text>
@@ -187,14 +186,14 @@
   <text class="t-note" x="670" y="202">· AN ERROR, in the console's error colour, for a kind this build does not know.</text>
 
   <rect class="reg" x="660" y="234" width="516" height="124" rx="6"/>
-  <text class="t-box"  x="670" y="254">the config editor — a WIDGET in the pane, not an overlay</text>
-  <text class="t-note" x="670" y="272">Opened with `alt-c` on the pane it configures. Its tabs and forms are GENERATED from</text>
-  <text class="t-note" x="670" y="284">the chosen node's manifest — SOURCE, PARAMS, FILTERS, ALERTS, ACTIONS, KEYMAP — so a</text>
-  <text class="t-note" x="670" y="296">node the console has never heard of gets a settings form for free.</text>
-  <text class="t-note" x="670" y="314">Being a widget rather than an overlay is the whole design: the pane it is drawn in can</text>
-  <text class="t-note" x="670" y="326">still be zoomed, moved, split or closed while it is open. An editor you cannot manage</text>
-  <text class="t-note" x="670" y="338">as a pane is an overlay wearing a pane's clothes — and it was one, once.</text>
-  <text class="t-note" x="670" y="352">Every rule list it draws, counts and deletes from is ONE list, in edit order.</text>
+  <text class="t-box"  x="670" y="254">CONFIGURATION IS A FILE — there is no config widget</text>
+  <text class="t-note" x="670" y="272">widgets.toml         which widgets can be placed, named, described, ordered</text>
+  <text class="t-note" x="670" y="284">nodes/&lt;name&gt;.toml    a node's params — re-read on every spawn</text>
+  <text class="t-note" x="670" y="296">tree.json            a pane's own settings, written by the gestures below</text>
+  <text class="t-note" x="670" y="314">There was an in-console editor over the same values, backed by a SQLite store that</text>
+  <text class="t-note" x="670" y="326">outranked the file. Two ways to write one setting, and the one an operator could</text>
+  <text class="t-note" x="670" y="338">read, diff and commit was the one that lost. The editor, the store and the two input</text>
+  <text class="t-note" x="670" y="352">owners it needed are all deleted; `alt-c` is free again.</text>
 
   <rect class="pane" x="660" y="378" width="516" height="106" rx="6"/>
   <text class="t-box"  x="670" y="398">the row menu — a dropdown ON the row, at its right edge</text>
@@ -212,7 +211,7 @@
   <text class="t-note" x="670" y="578">as a method on it, why the keys are a rebindable trie rather than a `match`, and why</text>
   <text class="t-note" x="670" y="590">a data source is a process with a manifest rather than a compiled-in widget.</text>
   <text class="t-note" x="670" y="610">The cost is that everything must survive being arranged in ways nobody anticipated:</text>
-  <text class="t-note" x="670" y="622">two panes on the same feed, a config editor inside a float, a menu open on a pane</text>
+  <text class="t-note" x="670" y="622">two panes on the same feed, a table inside a float, a menu open on a pane</text>
   <text class="t-note" x="670" y="634">that is about to lose the focus. Nearly every defect this crate has fixed was one of</text>
   <text class="t-note" x="670" y="646">those combinations — which is why the tests that matter here are CLASS tests, walking</text>
   <text class="t-note" x="670" y="658">every variant, rather than one more case added to a list.</text>
@@ -229,7 +228,7 @@
   <rect class="data" x="410" y="710" width="14" height="12" rx="2"/>
   <text class="t-note" x="430" y="720">per-pane state</text>
   <rect class="reg"  x="540" y="710" width="14" height="12" rx="2"/>
-  <text class="t-note" x="560" y="720">manifest-driven UI</text>
+  <text class="t-note" x="560" y="720">configuration, in files</text>
   <rect class="disk" x="680" y="710" width="14" height="12" rx="2"/>
   <text class="t-note" x="700" y="720">on disk</text>
   <rect class="err"  x="780" y="710" width="14" height="12" rx="2"/>

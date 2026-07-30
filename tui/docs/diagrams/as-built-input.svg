@@ -89,7 +89,7 @@
 
   <rect class="data" x="24" y="236" width="292" height="106" rx="6"/>
   <text class="t-box"  x="34" y="256">reconcile — BEFORE ownership is decided</text>
-  <text class="t-mono8" x="34" y="274">configs · pane state · grids · row menu ·</text>
+  <text class="t-mono8" x="34" y="274">pane state · grids · row menu ·</text>
   <text class="t-mono8" x="34" y="286">topic pick · entered</text>
   <text class="t-note" x="34" y="304">OPEN, OWNS-INPUT and DRAWN must agree. A menu left on</text>
   <text class="t-note" x="34" y="316">an unfocused pane takes no keys and cannot be dismissed,</text>
@@ -138,30 +138,32 @@
   <text class="t-note"  x="362" y="240">they are typing — `E` mid-rename used to detach a pane</text>
   <text class="t-note"  x="362" y="252">and `Ctrl-w h` used to jump to the HELP tab.</text>
 
-  <rect class="reg" x="352" y="276" width="384" height="150" rx="6"/>
+  <rect class="reg" x="352" y="276" width="384" height="122" rx="6"/>
   <text class="t-box"  x="362" y="296">A WIDGET IN A PANE — claims BARE keys only</text>
-  <text class="t-mono8" x="362" y="316">Form        the pane's config editor</text>
-  <text class="t-mono8" x="362" y="330">Dropdown    its source / view list</text>
-  <text class="t-mono8" x="362" y="344">RowMenu     the actions on a row</text>
-  <text class="t-mono8" x="362" y="358">RowForm     that action's parameters</text>
-  <text class="t-note"  x="362" y="378">$mod chords pass THROUGH these, so the pane they are</text>
-  <text class="t-note"  x="362" y="390">drawn in can still be zoomed, closed or split. That</text>
-  <text class="t-note"  x="362" y="402">reservation is exactly what lets them claim every bare</text>
-  <text class="t-note"  x="362" y="414">key there is — the difference between a widget and an overlay.</text>
+  <text class="t-mono8" x="362" y="316">RowMenu     the actions on a row</text>
+  <text class="t-mono8" x="362" y="330">RowForm     that action's parameters</text>
+  <text class="t-note"  x="362" y="350">$mod chords pass THROUGH these, so the pane they are</text>
+  <text class="t-note"  x="362" y="362">drawn in can still be zoomed, closed or split. That</text>
+  <text class="t-note"  x="362" y="374">reservation is exactly what lets them claim every bare</text>
+  <text class="t-note"  x="362" y="386">key there is — the difference between a widget and an overlay.</text>
 
-  <rect class="note" x="352" y="440" width="384" height="80" rx="6"/>
-  <text class="t-box"  x="362" y="460">Owner::None — nobody is typing</text>
-  <text class="t-note" x="362" y="478">Only here is a key a shortcut. One exception, checked</text>
-  <text class="t-note" x="362" y="490">first: a feed-drawing pane answers `Enter` before it has</text>
-  <text class="t-note" x="362" y="502">been stepped into, which is how an unbound pane offers</text>
-  <text class="t-note" x="362" y="514">the topic picker without the operator knowing to press `i`.</text>
+  <rect class="note" x="352" y="406" width="384" height="46" rx="6"/>
+  <text class="t-box"  x="362" y="424">Two more used to sit here</text>
+  <text class="t-note" x="362" y="442">`Form` and `Dropdown` went with the config pane — configuration is a FILE.</text>
 
-  <rect class="err" x="352" y="534" width="384" height="80" rx="6"/>
-  <text class="t-box"  x="362" y="554">CLASS TEST — driven off the enum, not a list</text>
-  <text class="t-note" x="362" y="572">`no_shortcut_fires_while_anything_owns_the_keyboard`</text>
-  <text class="t-note" x="362" y="584">walks Owner::ALL, presses the bare MOTION keys and the</text>
-  <text class="t-note" x="362" y="596">`alt-f` chord at each, and checks the focused pane after</text>
-  <text class="t-note" x="362" y="608">EVERY key. Its own list went stale once; the enum cannot.</text>
+  <rect class="note" x="352" y="460" width="384" height="76" rx="6"/>
+  <text class="t-box"  x="362" y="478">Owner::None — nobody is typing</text>
+  <text class="t-note" x="362" y="496">Only here is a key a shortcut. One exception, checked</text>
+  <text class="t-note" x="362" y="508">first: a feed-drawing pane answers `Enter` before it has</text>
+  <text class="t-note" x="362" y="520">been stepped into, which is how an unbound pane offers</text>
+  <text class="t-note" x="362" y="532">the topic picker without the operator knowing to press `i`.</text>
+
+  <rect class="err" x="352" y="544" width="384" height="76" rx="6"/>
+  <text class="t-box"  x="362" y="562">CLASS TEST — driven off the enum, not a list</text>
+  <text class="t-note" x="362" y="580">`no_shortcut_fires_while_anything_owns_the_keyboard`</text>
+  <text class="t-note" x="362" y="592">walks Owner::ALL, presses the bare MOTION keys and the</text>
+  <text class="t-note" x="362" y="604">`alt-f` chord at each, and checks the focused pane after</text>
+  <text class="t-note" x="362" y="616">EVERY key. Its own list went stale once; the enum cannot.</text>
 
   <!-- ================= column C · levels and verbs ================= -->
   <text class="t-sect" x="772" y="76">3 · THE LEVEL DECIDES WHAT A BARE KEY MEANS</text>
@@ -170,7 +172,7 @@
 
   <rect class="bus" x="772" y="86" width="404" height="188" rx="6"/>
   <text class="t-box"   x="782" y="106">a trie of chords, resolved by level</text>
-  <text class="t-mono8" x="782" y="126">normal     workspaces · add · config · help · quit</text>
+  <text class="t-mono8" x="782" y="126">normal     workspaces · add · help · quit</text>
   <text class="t-mono8" x="782" y="140">pane       focus · move · resize · close · `i` to enter</text>
   <text class="t-mono8" x="782" y="154">container  split · layout · float · resize the subtree</text>
   <text class="t-mono8" x="782" y="168">widget     the pane's own keys — only after `i`</text>
