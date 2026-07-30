@@ -1,0 +1,237 @@
+<!--
+  as-built-input.svg — where a keystroke goes, and who is allowed to have it.
+
+  Shows: the run loop, the ownership decision that happens before any shortcut
+  can fire, the guard that stops a bare key leaking past whoever owns the
+  keyboard, the four trie levels, and the Grid verbs the `widget` level drives.
+
+  This is the console's most-repaired area: nearly every input bug it has
+  shipped was one of these steps happening in the wrong order, or an owner that
+  forgot to say it had taken a key. The boxes marked "class test" are the ones
+  now asserted over EVERY variant, so the omission fails the build.
+
+  AS BUILT, on `tdag`.
+
+  Illustrates: docs/architecture.md §2 Input · docs/planning/VIM.md
+  Code: src/console/layout/tiling.rs (handle_key_inner, input_owner, level)
+        src/console/input/{trie,keys}.rs · src/console/widget/grid.rs
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so
+  it never depends on the host page colour. No external references, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 790" width="100%" role="img"
+     aria-label="Where a keystroke goes: the run loop, input ownership, the bare-key guard, the trie levels and the grid verbs">
+  <title>Console input, as built — ownership first, then the level, then the verb</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1200" height="790"/>
+  <rect class="frame" x="0.5" y="0.5" width="1199" height="789"/>
+
+  <text class="t-title" x="28" y="28">Console input, AS BUILT — who owns the keyboard is decided BEFORE any shortcut can fire</text>
+  <text class="t-sub"   x="28" y="46">src/console/layout/tiling.rs · src/console/input/{trie,keys}.rs · src/console/widget/grid.rs</text>
+
+  <!-- ================= column A · the pipeline ================= -->
+  <text class="t-sect" x="24" y="76">1 · ONE KEY, IN ORDER</text>
+
+  <rect class="mw" x="24" y="86" width="292" height="52" rx="6"/>
+  <text class="t-box"  x="34" y="106">crossterm event</text>
+  <text class="t-note" x="34" y="124">Polled with a timeout, so an idle console draws nothing.</text>
+
+  <path class="edge" d="M170,140 V156"/>
+
+  <rect class="err" x="24" y="158" width="292" height="58" rx="6"/>
+  <text class="t-box"  x="34" y="178">Ctrl-C — handled FIRST, before anything</text>
+  <text class="t-note" x="34" y="196">Raw mode does not deliver SIGINT: it arrives as an</text>
+  <text class="t-note" x="34" y="208">ordinary key, and a widget capturing text would eat it.</text>
+
+  <path class="edge" d="M170,218 V234"/>
+
+  <rect class="data" x="24" y="236" width="292" height="106" rx="6"/>
+  <text class="t-box"  x="34" y="256">reconcile — BEFORE ownership is decided</text>
+  <text class="t-mono8" x="34" y="274">configs · pane state · grids · row menu ·</text>
+  <text class="t-mono8" x="34" y="286">topic pick · entered</text>
+  <text class="t-note" x="34" y="304">OPEN, OWNS-INPUT and DRAWN must agree. A menu left on</text>
+  <text class="t-note" x="34" y="316">an unfocused pane takes no keys and cannot be dismissed,</text>
+  <text class="t-note" x="34" y="328">because Esc never reaches it. Reconciled first because a</text>
+  <text class="t-note" x="34" y="340">pane placed since the last frame has no state yet.</text>
+
+  <path class="edge" d="M170,344 V360"/>
+
+  <rect class="bus" x="24" y="362" width="292" height="46" rx="6"/>
+  <text class="t-box"  x="34" y="382">input_owner()  →  column 2</text>
+  <text class="t-note" x="34" y="400">One decision, one place, ranked. Never re-derived.</text>
+
+  <path class="edge" d="M170,410 V426"/>
+
+  <rect class="err" x="24" y="428" width="292" height="96" rx="6"/>
+  <text class="t-box"  x="34" y="448">THE GUARD — a bare key stops here</text>
+  <text class="t-note" x="34" y="466">If anyone owns the keyboard and the key carries no $mod,</text>
+  <text class="t-note" x="34" y="478">it goes no further. One guard after the match, so an</text>
+  <text class="t-note" x="34" y="490">owner arm added later cannot forget to return — it used</text>
+  <text class="t-note" x="34" y="502">to be a convention ("every arm returns"), and the one arm</text>
+  <text class="t-note" x="34" y="514">that quietly did not let bare `j` move the FOCUS.</text>
+
+  <path class="edge" d="M170,526 V542"/>
+
+  <rect class="mw" x="24" y="544" width="292" height="70" rx="6"/>
+  <text class="t-box"  x="34" y="564">Esc rules · the `:` leader · the trie</text>
+  <text class="t-note" x="34" y="582">Esc is RESERVED — Binding::parse refuses it — so every</text>
+  <text class="t-note" x="34" y="594">Esc rule lives in code: it ascends exactly ONE level,</text>
+  <text class="t-note" x="34" y="606">widget → pane → container, so it has a knowable end.</text>
+
+  <path class="edge" d="M318,580 H344"/>
+
+  <!-- ================= column B · the owners ================= -->
+  <text class="t-sect" x="352" y="76">2 · Owner::ALL — RANKED, AND EVERY ONE IS EXERCISED BY A CLASS TEST</text>
+
+  <rect class="pane" x="352" y="86" width="384" height="176" rx="6"/>
+  <text class="t-box"  x="362" y="106">TYPING — claims the keyboard OUTRIGHT</text>
+  <text class="t-mono8" x="362" y="126">Help        the reference page, with a search box</text>
+  <text class="t-mono8" x="362" y="140">Rename      a pane or workspace title</text>
+  <text class="t-mono8" x="362" y="154">Palette     the finder</text>
+  <text class="t-mono8" x="362" y="168">CommandLine the `:` line</text>
+  <text class="t-mono8" x="362" y="182">Picker      which widget to place</text>
+  <text class="t-mono8" x="362" y="196">TopicPick   which feed this pane draws</text>
+  <text class="t-note"  x="362" y="216">Every one of these arms RETURNS unconditionally. While</text>
+  <text class="t-note"  x="362" y="228">somebody is typing, no shortcut may fire out of what</text>
+  <text class="t-note"  x="362" y="240">they are typing — `E` mid-rename used to detach a pane</text>
+  <text class="t-note"  x="362" y="252">and `Ctrl-w h` used to jump to the HELP tab.</text>
+
+  <rect class="reg" x="352" y="276" width="384" height="150" rx="6"/>
+  <text class="t-box"  x="362" y="296">A WIDGET IN A PANE — claims BARE keys only</text>
+  <text class="t-mono8" x="362" y="316">Form        the pane's config editor</text>
+  <text class="t-mono8" x="362" y="330">Dropdown    its source / view list</text>
+  <text class="t-mono8" x="362" y="344">RowMenu     the actions on a row</text>
+  <text class="t-mono8" x="362" y="358">RowForm     that action's parameters</text>
+  <text class="t-note"  x="362" y="378">$mod chords pass THROUGH these, so the pane they are</text>
+  <text class="t-note"  x="362" y="390">drawn in can still be zoomed, closed or split. That</text>
+  <text class="t-note"  x="362" y="402">reservation is exactly what lets them claim every bare</text>
+  <text class="t-note"  x="362" y="414">key there is — the difference between a widget and an overlay.</text>
+
+  <rect class="note" x="352" y="440" width="384" height="80" rx="6"/>
+  <text class="t-box"  x="362" y="460">Owner::None — nobody is typing</text>
+  <text class="t-note" x="362" y="478">Only here is a key a shortcut. One exception, checked</text>
+  <text class="t-note" x="362" y="490">first: a feed-drawing pane answers `Enter` before it has</text>
+  <text class="t-note" x="362" y="502">been stepped into, which is how an unbound pane offers</text>
+  <text class="t-note" x="362" y="514">the topic picker without the operator knowing to press `i`.</text>
+
+  <rect class="err" x="352" y="534" width="384" height="80" rx="6"/>
+  <text class="t-box"  x="362" y="554">CLASS TEST — driven off the enum, not a list</text>
+  <text class="t-note" x="362" y="572">`no_shortcut_fires_while_anything_owns_the_keyboard`</text>
+  <text class="t-note" x="362" y="584">walks Owner::ALL, presses the bare MOTION keys and the</text>
+  <text class="t-note" x="362" y="596">`alt-f` chord at each, and checks the focused pane after</text>
+  <text class="t-note" x="362" y="608">EVERY key. Its own list went stale once; the enum cannot.</text>
+
+  <!-- ================= column C · levels and verbs ================= -->
+  <text class="t-sect" x="772" y="76">3 · THE LEVEL DECIDES WHAT A BARE KEY MEANS</text>
+
+  <path class="edge" d="M738,352 H768"/>
+
+  <rect class="bus" x="772" y="86" width="404" height="188" rx="6"/>
+  <text class="t-box"   x="782" y="106">a trie of chords, resolved by level</text>
+  <text class="t-mono8" x="782" y="126">normal     workspaces · add · config · help · quit</text>
+  <text class="t-mono8" x="782" y="140">pane       focus · move · resize · close · `i` to enter</text>
+  <text class="t-mono8" x="782" y="154">container  split · layout · float · resize the subtree</text>
+  <text class="t-mono8" x="782" y="168">widget     the pane's own keys — only after `i`</text>
+  <text class="t-note"  x="782" y="188">A widget claims BARE keys and nothing else. `$mod` is the</text>
+  <text class="t-note"  x="782" y="200">window manager's at EVERY level, which is the rule that</text>
+  <text class="t-note"  x="782" y="212">makes the rest of it safe.</text>
+  <text class="t-note"  x="782" y="232">Bindings are DATA, not a `match`: they can be rebound in</text>
+  <text class="t-note"  x="782" y="244">the keymap file, counted (`3j` moves three rows, `2dd`</text>
+  <text class="t-note"  x="782" y="256">needs no separate implementation), and listed on the help</text>
+  <text class="t-note"  x="782" y="268">page — which is why the console never calls Grid::handle_key.</text>
+
+  <path class="edge" d="M974,276 V292"/>
+
+  <rect class="pane" x="772" y="294" width="404" height="140" rx="6"/>
+  <text class="t-box"   x="782" y="314">widget level — what a table answers</text>
+  <text class="t-mono8" x="782" y="334">j k ↑ ↓        row cursor        g g / G   first · last</text>
+  <text class="t-mono8" x="782" y="348">^d ^u PgDn PgUp  a screenful     h l ← →   column cursor</text>
+  <text class="t-mono8" x="782" y="362">v              visual range      Enter     actions on the row</text>
+  <text class="t-mono8" x="782" y="376">d d  y y  p  P  u   delete · yank · paste · undo a column</text>
+  <text class="t-note"  x="782" y="396">ONE AXIS IS MARKED AT A TIME — the axis you MOVE is the</text>
+  <text class="t-note"  x="782" y="408">one that shows, because drawing both puts a cross on the</text>
+  <text class="t-note"  x="782" y="420">screen and two answers to "what am I on". Esc marks</text>
+  <text class="t-note"  x="782" y="432">neither, and then a row action has nothing to act on.</text>
+
+  <path class="edge" d="M974,436 V452"/>
+
+  <rect class="data" x="772" y="454" width="404" height="160" rx="6"/>
+  <text class="t-box"   x="782" y="474">every verb runs between the same two calls</text>
+  <text class="t-mono8" x="782" y="494">before_move → move_cursor | move_col | toggle_visual</text>
+  <text class="t-mono8" x="782" y="508">            | cursor_to_end | set_col | scroll → after_move</text>
+  <text class="t-note"  x="782" y="528">before: put the cursor back on the row it names, by</text>
+  <text class="t-note"  x="782" y="540">IDENTITY — a streaming feed reorders under it.</text>
+  <text class="t-note"  x="782" y="558">after: remember the row landed on, mark the axis moved,</text>
+  <text class="t-note"  x="782" y="570">and carry the vertical window along.</text>
+  <text class="t-note"  x="782" y="590">This bookkeeping lived inside Grid::handle_key, which the</text>
+  <text class="t-note"  x="782" y="602">console does not call — so the keymap path skipped all of</text>
+  <text class="t-note"  x="782" y="614">it. Now handle_key calls these verbs too: one implementation.</text>
+
+  <!-- ================= the rule ================= -->
+  <rect class="note" x="24" y="636" width="1152" height="86" rx="6"/>
+  <text class="t-box"  x="34" y="656">THE RULE THIS WHOLE PICTURE EXISTS TO KEEP</text>
+  <text class="t-note" x="34" y="676">**No shortcut fires out of what somebody is typing, and no key does two things.** Every bug this area has shipped was one of: an owner that took a key without</text>
+  <text class="t-note" x="34" y="688">saying so, so the keymap acted on it as well; an owner that let a bare key through, so a list stayed open on a pane the focus had left; or a published key with no</text>
+  <text class="t-note" x="34" y="700">handler, so a hint on screen named a key that did nothing. All three are now class tests: the key tables are pressed at their handlers in BOTH directions, every</text>
+  <text class="t-note" x="34" y="712">owner is exercised from the enum, and every chord-shaped token drawn on screen must resolve. A surface added later fails the build rather than shipping.</text>
+
+  <!-- ================= legend ================= -->
+  <text class="t-sect" x="28" y="742">LEGEND</text>
+
+  <rect class="mw"   x="30"  y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="762">the loop</text>
+  <rect class="data" x="130" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="150" y="762">state kept in agreement</text>
+  <rect class="bus"  x="290" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="310" y="762">the decision · the keymap</text>
+  <rect class="pane" x="460" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="480" y="762">a surface that takes keys</text>
+  <rect class="reg"  x="626" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="646" y="762">a widget inside a pane</text>
+  <rect class="err"  x="782" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="802" y="762">a guard · a class test</text>
+  <rect class="note" x="932" y="752" width="14" height="12" rx="2"/>
+  <text class="t-note" x="952" y="762">note</text>
+</svg>

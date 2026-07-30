@@ -1,0 +1,302 @@
+<!--
+  as-built-dataflow.svg — the data path THAT EXISTS, node to screen and back.
+
+  Shows: a node process writing JSONL on stdout, the supervisor thread that
+  reads it, the bus it lands on, the one lock the render walk takes per frame,
+  and the path a chosen row action takes back down the node's stdin. Every cap
+  and every refusal on the way is named, because a point that does not arrive is
+  the console's most common failure and the reason is always one of them.
+
+  AS BUILT, on `tdag`. The four `console-*.svg` diagrams beside this one
+  illustrate docs/planning/console-plugins.md — the DESIGN, parts of which are
+  deliberately not built (no middleware stack, no materialised Table per topic,
+  no task DAG). Read this one for what the code does today.
+
+  Illustrates: docs/architecture.md §1 The shape · §3 The data layer
+  Code: src/node/{manager,bus,wire,schema}.rs · src/console/widget/feed.rs
+        src/console/layout/{tiling,render}.rs · services/
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so
+  it never depends on the host page colour. Light pastel fills, dark strokes,
+  dark text. No external references, no fonts, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 830" width="100%" role="img"
+     aria-label="The console data path as built: node stdout to supervisor to bus to grid to screen, and a row action back down stdin">
+  <title>Console data flow, as built — stdout to bus to pane, and actions back</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <marker id="arrow-err" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bf3a25"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+      .edge-e { fill:none; stroke:#bf3a25; stroke-width:1.4; marker-end:url(#arrow-err); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .t-red   { fill:#a8331f; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1200" height="830"/>
+  <rect class="frame" x="0.5" y="0.5" width="1199" height="829"/>
+
+  <text class="t-title" x="28" y="28">Console data flow, AS BUILT — one wire in, one lock per frame, one wire back</text>
+  <text class="t-sub"   x="28" y="46">src/node/{manager,bus,wire}.rs · src/console/widget/feed.rs · src/console/layout/{tiling,render}.rs · services/</text>
+
+  <!-- ================= 1 · the nodes ================= -->
+  <text class="t-sect" x="24" y="76">1 · NODES — SEPARATE PROCESSES</text>
+
+  <rect class="node" x="24" y="86" width="252" height="150" rx="6"/>
+  <text class="t-box"   x="34" y="106">A NODE is any program</text>
+  <text class="t-mono8" x="34" y="124">services/gen.py         1000 instruments</text>
+  <text class="t-mono8" x="34" y="137">services/news.py        RSS + sentiment</text>
+  <text class="t-mono8" x="34" y="150">services/kalshi.py      REST poll</text>
+  <text class="t-mono8" x="34" y="163">services/polymarket.py  live WS book</text>
+  <text class="t-note"  x="34" y="182">The bundled four are python and stdlib-only,</text>
+  <text class="t-note"  x="34" y="194">so nothing has to be installed on the machine</text>
+  <text class="t-note"  x="34" y="206">where it matters. Nothing in the contract is</text>
+  <text class="t-note"  x="34" y="218">python: it is stdin, stdout and JSON lines.</text>
+  <text class="t-note"  x="34" y="231">Registered as TOML in &lt;config&gt;/console/nodes/</text>
+
+  <rect class="data" x="24" y="248" width="252" height="176" rx="6"/>
+  <text class="t-box"   x="34" y="268">THE WIRE — stdout, one JSON per line</text>
+  <text class="t-note"  x="34" y="285">FIRST line, always, before any point:</text>
+  <text class="t-mono8" x="34" y="299">{"event":"schema","data":{</text>
+  <text class="t-mono8" x="34" y="311">  measurement, tags, fields,</text>
+  <text class="t-mono8" x="34" y="323">  params, actions, retain}}</text>
+  <text class="t-note"  x="34" y="341">then, for as long as it runs:</text>
+  <text class="t-mono8" x="34" y="355">{"event":"tick","data":{tags{},</text>
+  <text class="t-mono8" x="34" y="367">  fields{}, time}}</text>
+  <text class="t-note"  x="34" y="386">decimals are exact STRINGS · tags are strings</text>
+  <text class="t-note"  x="34" y="398">time is epoch NANOSECONDS</text>
+  <text class="t-note"  x="34" y="416">stderr is the node's log, bounded, never data.</text>
+
+  <rect class="mw" x="24" y="436" width="252" height="96" rx="6"/>
+  <text class="t-box"  x="34" y="456">services/_wire.py — ONE decoder</text>
+  <text class="t-note" x="34" y="474">decode: the console's JSON envelope AND a</text>
+  <text class="t-note" x="34" y="486">human's `rate 200`. Commands: reads the fd,</text>
+  <text class="t-note" x="34" y="498">not readline, so two commands in one write</text>
+  <text class="t-note" x="34" y="510">both arrive. All four scripts import it —</text>
+  <text class="t-note" x="34" y="522">two readers of one format WILL drift.</text>
+
+  <!-- ================= 2 · the supervisor ================= -->
+  <text class="t-sect" x="308" y="76">2 · node::manager — ONE OS THREAD PER NODE</text>
+
+  <path class="edge" d="M278,150 H304"/>
+  <text class="t-edge mid" x="291" y="144">stdout</text>
+
+  <rect class="mw" x="308" y="86" width="278" height="200" rx="6"/>
+  <text class="t-box"  x="318" y="106">supervise — spawn · read · publish</text>
+  <text class="t-note" x="318" y="124">Off the render thread, always. That is the one</text>
+  <text class="t-note" x="318" y="136">invariant this module exists to keep.</text>
+  <text class="t-note" x="318" y="154">· backoff resets on SUCCESS, not on attempt</text>
+  <text class="t-note" x="318" y="166">· the config is re-read on EVERY spawn, so a</text>
+  <text class="t-note" x="318" y="178">  setting saved now reaches the next restart</text>
+  <text class="t-note" x="318" y="190">· ONE PROCESS PER NAME — a second start is</text>
+  <text class="t-note" x="318" y="202">  refused, because Inboxes is keyed by name</text>
+  <text class="t-note" x="318" y="214">· stopping kills the PROCESS: a reader parked</text>
+  <text class="t-note" x="318" y="226">  on a pipe cannot notice a flag</text>
+  <text class="t-note" x="318" y="238">· the console kills its nodes on the way out</text>
+  <text class="t-note" x="318" y="256">Status per node: state, uptime, noise, rejected,</text>
+  <text class="t-note" x="318" y="268">topic, and a bounded ring of log lines.</text>
+
+  <rect class="data" x="308" y="298" width="278" height="86" rx="6"/>
+  <text class="t-box"  x="318" y="318">capped_lines — the reader</text>
+  <text class="t-note" x="318" y="336">1 MiB per line, then truncate and RESYNC on the</text>
+  <text class="t-note" x="318" y="348">next newline. Bad UTF-8 is replaced, not fatal:</text>
+  <text class="t-note" x="318" y="360">`lines()` yields Err for it and one stray byte</text>
+  <text class="t-note" x="318" y="372">used to silence a node for its whole lifetime.</text>
+
+  <rect class="bus" x="308" y="396" width="278" height="72" rx="6"/>
+  <text class="t-box"  x="318" y="416">wire::classify — THE dispatch rule</text>
+  <text class="t-note" x="318" y="434">Shared with `quantui validate`, so a node cannot</text>
+  <text class="t-note" x="318" y="446">validate clean and behave differently when run.</text>
+  <text class="t-note" x="318" y="458">Anything else is NOISE: counted, first 3 shown.</text>
+
+  <rect class="mw" x="308" y="480" width="278" height="82" rx="6"/>
+  <text class="t-box"  x="318" y="500">Inboxes — the way back IN</text>
+  <text class="t-note" x="318" y="518">The child's stdin, parked under the node's name.</text>
+  <text class="t-note" x="318" y="530">Each pipe has its own lock, so a node that does</text>
+  <text class="t-note" x="318" y="542">not read its stdin blocks only itself. A dead</text>
+  <text class="t-note" x="318" y="554">node answers with a reason, never a silent no-op.</text>
+
+  <!-- ================= 3 · the bus ================= -->
+  <text class="t-sect" x="618" y="76">3 · node::bus::Bus — Arc&lt;Mutex&lt;Bus&gt;&gt;</text>
+
+  <path class="edge" d="M588,150 H614"/>
+  <path class="edge" d="M588,330 H614"/>
+
+  <rect class="bus" x="618" y="86" width="270" height="212" rx="6"/>
+  <text class="t-box"   x="628" y="106">topics: BTreeMap&lt;String, Topic&gt;</text>
+  <text class="t-mono8" x="628" y="124">key = "&lt;node&gt;.&lt;measurement&gt;"</text>
+  <text class="t-note"  x="628" y="142">A Topic holds:</text>
+  <text class="t-note"  x="628" y="156">· the SCHEMA the node declared, on start</text>
+  <text class="t-note"  x="628" y="168">· the last point per SERIES, published since</text>
+  <text class="t-note"  x="628" y="180">· optionally a bounded log ring, for feeds</text>
+  <text class="t-note"  x="628" y="192">  whose reading is a window, not a snapshot</text>
+  <text class="t-note"  x="628" y="204">· seq — bumped on every landing</text>
+  <text class="t-note"  x="628" y="224" font-weight="bold">Three caps, none of them optional:</text>
+  <text class="t-mono8" x="628" y="240">SERIES_CAP 2000   per topic</text>
+  <text class="t-mono8" x="628" y="253">LOG_CAP    5000   per topic ring</text>
+  <text class="t-mono8" x="628" y="266">TOPIC_CAP   256   over the whole bus</text>
+  <text class="t-note"  x="628" y="286">A weeks-long process has no room for an unbounded map.</text>
+
+  <rect class="err" x="618" y="312" width="270" height="128" rx="6"/>
+  <text class="t-box"  x="628" y="332">REFUSED — counted and said, not dropped</text>
+  <text class="t-note" x="628" y="350">Undeclared — a point before its schema line.</text>
+  <text class="t-note" x="628" y="362">This is the failure that looks like a broken</text>
+  <text class="t-note" x="628" y="374">console: an empty pane and no reason.</text>
+  <text class="t-note" x="628" y="392">Guarded — order/ fill/ position/ account/ kill.</text>
+  <text class="t-note" x="628" y="404">A plugin may not forge the money path.</text>
+  <text class="t-note" x="628" y="422">SeriesFull / TopicsFull — an id or a timestamp</text>
+  <text class="t-note" x="628" y="434">in a TAG is unbounded rows. Told, not absorbed.</text>
+
+  <rect class="note" x="618" y="454" width="270" height="72" rx="6"/>
+  <text class="t-box"  x="628" y="474">seq is what schedules a redraw</text>
+  <text class="t-note" x="628" y="492">The run loop compares Bus::seq between polls and</text>
+  <text class="t-note" x="628" y="504">draws only when it moved, so an idle feed costs</text>
+  <text class="t-note" x="628" y="516">nothing. The bus never triggers a frame itself.</text>
+
+  <!-- ================= 4 · the console ================= -->
+  <text class="t-sect" x="920" y="76">4 · THE CONSOLE — ONE LOCK PER FRAME</text>
+
+  <path class="edge" d="M890,150 H916"/>
+  <text class="t-edge mid" x="903" y="144">read</text>
+
+  <rect class="pane" x="920" y="86" width="256" height="176" rx="6"/>
+  <text class="t-box"  x="930" y="106">render — the draw walk</text>
+  <text class="t-note" x="930" y="124">The bus is locked ONCE for the whole walk and</text>
+  <text class="t-note" x="930" y="136">dropped before the breadcrumb: a std Mutex is</text>
+  <text class="t-note" x="930" y="148">NOT reentrant, and reading it again inside the</text>
+  <text class="t-note" x="930" y="160">walk deadlocked the thread against itself.</text>
+  <text class="t-note" x="930" y="178">Eight panes would otherwise take the lock eight</text>
+  <text class="t-note" x="930" y="190">times and two of them could draw different</text>
+  <text class="t-note" x="930" y="202">instants of the same feed.</text>
+  <text class="t-note" x="930" y="220">feed::bind resolves which topic a pane draws:</text>
+  <text class="t-note" x="930" y="232">its `topic`, else its `node`, else the only one</text>
+  <text class="t-note" x="930" y="244">running. Two candidates and no instruction ASKS</text>
+  <text class="t-note" x="930" y="256">rather than guessing — Enter opens the picker.</text>
+
+  <rect class="data" x="920" y="278" width="256" height="106" rx="6"/>
+  <text class="t-box"  x="930" y="298">feed::columns + feed::table</text>
+  <text class="t-note" x="930" y="316">Columns come from the MANIFEST, never from the</text>
+  <text class="t-note" x="930" y="328">data: a field absent from this second's points</text>
+  <text class="t-note" x="930" y="340">is still a column, so the table does not change</text>
+  <text class="t-note" x="930" y="352">shape under the operator.</text>
+  <text class="t-mono8" x="930" y="371">→ (Vec&lt;Column&gt;, Vec&lt;GridRow&gt;)</text>
+
+  <path class="edge" d="M1048,386 V400"/>
+
+  <rect class="pane" x="920" y="404" width="256" height="170" rx="6"/>
+  <text class="t-box"  x="930" y="424">Grid, one per pane — App::grids[pane]</text>
+  <text class="t-note" x="930" y="442">Takes columns and rows every frame and keeps</text>
+  <text class="t-note" x="930" y="454">only the INTERACTION state across refreshes:</text>
+  <text class="t-note" x="930" y="472">· cursor by IDENTITY (the series key), so a</text>
+  <text class="t-note" x="930" y="484">  point landing mid-keystroke cannot move it</text>
+  <text class="t-note" x="930" y="496">· the vertical window, filters, search</text>
+  <text class="t-note" x="930" y="508">· highlight + alert rules, column order + undo</text>
+  <text class="t-note" x="930" y="526">Nothing that produces rows owns a cursor.</text>
+  <text class="t-note" x="930" y="544">Pruned with its pane — ids are never reused.</text>
+  <text class="t-note" x="930" y="562">Given its pane's drawn area after each frame</text>
+  <text class="t-note" x="930" y="574">(LeafHit::body) — the walk draws a CLONE, and</text>
+  <text class="t-note" x="930" y="586">a grid that never learnt its height windows</text>
+  <text class="t-note" x="930" y="598">one row and pages by one.</text>
+
+  <!-- ================= 5 · the action path ================= -->
+  <text class="t-sect" x="24" y="590">5 · AND BACK — A CHOSEN ROW ACTION GOES DOWN THE SAME NODE'S STDIN</text>
+
+  <rect class="pane" x="24" y="600" width="188" height="66" rx="6"/>
+  <text class="t-box"  x="34" y="620">Enter on a row</text>
+  <text class="t-note" x="34" y="637">The grid answers with the row's</text>
+  <text class="t-note" x="34" y="649">series KEY, from its filtered view</text>
+  <text class="t-note" x="34" y="661">— never a screen position.</text>
+
+  <path class="edge" d="M214,633 H244"/>
+
+  <rect class="reg" x="246" y="600" width="196" height="66" rx="6"/>
+  <text class="t-box"  x="256" y="620">offers — merged by id</text>
+  <text class="t-note" x="256" y="637">The NODE's declared actions first</text>
+  <text class="t-note" x="256" y="649">(they are specific to what is on</text>
+  <text class="t-note" x="256" y="661">screen), then actions.toml.</text>
+
+  <path class="edge" d="M444,633 H474"/>
+
+  <rect class="reg" x="476" y="600" width="196" height="66" rx="6"/>
+  <text class="t-box"  x="486" y="620">a form, if it has params</text>
+  <text class="t-note" x="486" y="637">Built from the manifest. Enter</text>
+  <text class="t-note" x="486" y="649">submits, Esc leaves ONE level.</text>
+  <text class="t-note" x="486" y="661">A blank field is OMITTED.</text>
+
+  <path class="edge" d="M674,633 H704"/>
+
+  <rect class="mw" x="706" y="600" width="196" height="66" rx="6"/>
+  <text class="t-box"  x="716" y="620">Inboxes::send</text>
+  <text class="t-note" x="716" y="637">One JSONL line with an id, so an</text>
+  <text class="t-note" x="716" y="649">error coming back attaches to the</text>
+  <text class="t-note" x="716" y="661">action that caused it.</text>
+
+  <path class="edge" d="M904,633 H934"/>
+
+  <rect class="node" x="936" y="600" width="240" height="66" rx="6"/>
+  <text class="t-box"  x="946" y="620">the node's stdin</text>
+  <text class="t-note" x="946" y="637">_wire.decode turns the envelope and</text>
+  <text class="t-note" x="946" y="649">the hand-typed form into the same</text>
+  <text class="t-note" x="946" y="661">[command, *args]. One channel, both.</text>
+
+  <!-- ================= notes ================= -->
+  <rect class="note" x="24" y="686" width="1152" height="72" rx="6"/>
+  <text class="t-box"  x="34" y="706">WHAT THIS SHAPE BUYS, AND WHAT IT COSTS</text>
+  <text class="t-note" x="34" y="724">The console cannot open a catalogue, an event store or an auth database — a data source is a PROCESS, and the only thing crossing the boundary is text. A node</text>
+  <text class="t-note" x="34" y="736">can be written in anything, crash without taking the console with it, and be restarted under the operator's eye. The cost is that everything must be expressible</text>
+  <text class="t-note" x="34" y="748">as tags and fields, and that a schema mistake shows up as an empty pane — which is why every refusal above is counted and reported rather than dropped.</text>
+
+  <!-- ================= legend ================= -->
+  <text class="t-sect" x="28" y="778">LEGEND — the same colours, box style and arrowhead as the four console-*.svg design diagrams</text>
+
+  <rect class="node" x="30"  y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="798">node (a process)</text>
+  <rect class="bus"  x="150" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="170" y="798">bus / dispatch</text>
+  <rect class="data" x="264" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="284" y="798">the wire · columns + rows</text>
+  <rect class="pane" x="424" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="444" y="798">pane + view</text>
+  <rect class="mw"   x="530" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="550" y="798">manager / control channel</text>
+  <rect class="reg"  x="700" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="720" y="798">manifest-driven UI</text>
+  <rect class="err"  x="840" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="860" y="798">refusal path</text>
+  <rect class="note" x="950" y="788" width="14" height="12" rx="2"/>
+  <text class="t-note" x="970" y="798">note</text>
+</svg>

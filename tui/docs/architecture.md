@@ -20,6 +20,10 @@ a library, so `#[cfg(test)]` usage is visible to `dead_code` and a blanket
 data layer was deleted rather than migrated; its replacement — nodes, a bus and
 a view — is built, and §3 is the story of why the swap happened that way.
 
+**Three diagrams of the code as it stands** are in `docs/diagrams/`, indexed at
+the end of this file: the data path, the input path, and the layout. Start with
+them if you would rather see the shape than read it.
+
 ---
 
 ## 1. The shape
@@ -465,3 +469,45 @@ bugs. Nothing now checks that the console's idea of a producer's shape matches
 what the producer sends — and under §3's design that check has an obvious home,
 because a node's schema is declared on the wire rather than inferred. It should
 be rebuilt there.
+
+---
+
+## Diagrams
+
+Hand-written SVGs in `docs/diagrams/`, self-contained: each paints its own
+opaque canvas, so it is legible on a light or a dark page, and none of them
+reference a font, a script or anything else outside the file.
+
+**These three are AS BUILT** — they describe what the code does on this branch,
+and each names the caps, the refusals and the traps that go with it.
+
+- **[`as-built-dataflow.svg`](diagrams/as-built-dataflow.svg)** — node to screen
+  and back. Look at it for what a node writes and in what order, what the
+  supervisor does with it, what the bus keeps and what it refuses (and every cap
+  by name), the one lock the render walk takes per frame, and the path a chosen
+  row action takes back down the same node's stdin. §1, §3.
+- **[`as-built-input.svg`](diagrams/as-built-input.svg)** — where a keystroke
+  goes. Look at it for the order the steps happen in, `Owner::ALL` and what each
+  owner claims, the guard that stops a bare key leaking past whoever owns the
+  keyboard, the four trie levels, and the `before_move`/`after_move` pair every
+  grid verb runs between. §2, §7.
+- **[`as-built-layout.svg`](diagrams/as-built-layout.svg)** — the tree and what
+  hangs off it. Look at it for what a `Split` and a `Leaf` carry, the second
+  layer the floats add and the trap that sets, the per-pane maps and why they
+  are pruned together, the three surfaces a pane can draw, and what does and does
+  not reach `tree.json`. §1, §5, §6.
+
+**These four illustrate the DESIGN**, not the build —
+`docs/planning/console-plugins.md`, parts of which are deliberately not
+implemented (there is no middleware stack, no materialised `Table` per topic and
+no task DAG). Read them for where this is going, and the three above for where
+it is. Their index, with what to look at each one for, is in that plan's own
+*Diagrams* section: [`console-bus.svg`](diagrams/console-bus.svg),
+[`console-node-lifecycle.svg`](diagrams/console-node-lifecycle.svg),
+[`console-registry.svg`](diagrams/console-registry.svg),
+[`console-pane.svg`](diagrams/console-pane.svg).
+
+All seven share one visual language: amber = a node (an OS process), blue = the
+bus or the host, teal = data derived from points, purple = a pane and its view,
+grey = the manager or the control channel, rose = manifest-driven UI, dashed
+sand = state on disk, red = a refusal, a guard or a trap.

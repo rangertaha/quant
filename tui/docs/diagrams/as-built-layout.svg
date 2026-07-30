@@ -1,0 +1,239 @@
+<!--
+  as-built-layout.svg — the tiling tree, the floats, and the state hanging off a pane.
+
+  Shows: what a workspace is made of, what a leaf carries, where the per-pane
+  state lives and why it is pruned, and the three surfaces a pane can put on
+  screen. Also the persistence round trip: what reaches tree.json and what
+  deliberately does not.
+
+  AS BUILT, on `tdag`.
+
+  Illustrates: docs/architecture.md §1 The shape · §4 Persistence
+  Code: src/console/layout/{tile,tiling,persist,render}.rs
+        src/console/widget/{kind,config,rowmenu}.rs
+
+  Light/dark: this file paints its OWN opaque neutral canvas (the .bg rect), so
+  it never depends on the host page colour. No external references, no script.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="100%" role="img"
+     aria-label="The tiling tree: workspaces, splits, leaves, floats, per-pane state and what is persisted">
+  <title>Console layout, as built — the tree, the floats, and what hangs off a pane</title>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#39424e"/>
+    </marker>
+    <style>
+      .bg     { fill:#f2f4f7; }
+      .frame  { fill:none; stroke:#c3ccd6; stroke-width:1; }
+
+      .node   { fill:#fbe3c2; stroke:#a4620d; stroke-width:1.5; }
+      .bus    { fill:#d8e7fb; stroke:#1f5fa8; stroke-width:1.5; }
+      .data   { fill:#d2eee0; stroke:#1a7a52; stroke-width:1.5; }
+      .pane   { fill:#e5daf6; stroke:#6a3fb2; stroke-width:1.5; }
+      .mw     { fill:#dfe4ea; stroke:#586475; stroke-width:1.5; }
+      .reg    { fill:#f9dbe2; stroke:#a83350; stroke-width:1.5; }
+      .disk   { fill:#eee5cf; stroke:#8a7333; stroke-width:1.5; stroke-dasharray:5 3; }
+      .err    { fill:#fbdcd7; stroke:#bf3a25; stroke-width:1.5; }
+      .note   { fill:#e9edf2; stroke:#98a4b3; stroke-width:1; }
+
+      .tree   { fill:none; stroke:#39424e; stroke-width:1.2; }
+      .edge   { fill:none; stroke:#39424e; stroke-width:1.4; marker-end:url(#arrow); }
+      .edge-d { fill:none; stroke:#39424e; stroke-width:1.2; stroke-dasharray:5 3;
+                marker-end:url(#arrow); }
+
+      .t-title { font-family:sans-serif; font-size:16px; font-weight:bold; fill:#1d232b; }
+      .t-sub   { font-family:sans-serif; font-size:11px; fill:#4b5663; }
+      .t-sect  { font-family:sans-serif; font-size:10px; font-weight:bold; fill:#4b5663;
+                 letter-spacing:0.6px; }
+      .t-box   { font-family:monospace; font-size:11px; font-weight:bold; fill:#1d232b; }
+      .t-mono  { font-family:monospace; font-size:9.5px; fill:#2b3138; }
+      .t-mono8 { font-family:monospace; font-size:8.5px; fill:#2b3138; }
+      .t-note  { font-family:sans-serif; font-size:9px; fill:#46505d; }
+      .t-edge  { font-family:sans-serif; font-size:9px; font-style:italic; fill:#333b45; }
+      .mid     { text-anchor:middle; }
+      .end     { text-anchor:end; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1200" height="780"/>
+  <rect class="frame" x="0.5" y="0.5" width="1199" height="779"/>
+
+  <text class="t-title" x="28" y="28">Console layout, AS BUILT — an i3 tree of splits and leaves, with the state keyed to the leaves</text>
+  <text class="t-sub"   x="28" y="46">src/console/layout/{tile,tiling,persist,render}.rs · src/console/widget/kind.rs</text>
+
+  <!-- ================= 1 · the tree ================= -->
+  <text class="t-sect" x="24" y="76">1 · THE TREE — PURE DATA, EVERY LAYOUT OPERATION IS A METHOD ON IT</text>
+
+  <rect class="bus" x="24" y="86" width="196" height="44" rx="6"/>
+  <text class="t-box"  x="34" y="106">App.tree — Tabbed</text>
+  <text class="t-note" x="34" y="122">the workspace strip</text>
+
+  <path class="tree" d="M122,132 V150 H72 V166"/>
+  <path class="tree" d="M122,150 H249 V166"/>
+
+  <rect class="mw" x="24" y="168" width="150" height="40" rx="6"/>
+  <text class="t-box"  x="34" y="188">ws "1" — Cols</text>
+  <text class="t-note" x="34" y="202">a Split</text>
+
+  <rect class="mw" x="190" y="168" width="118" height="40" rx="6"/>
+  <text class="t-box"  x="198" y="188">ws "2" — Rows</text>
+  <text class="t-note" x="198" y="202">a Split</text>
+
+  <path class="tree" d="M72,210 V228 H52 V244"/>
+  <path class="tree" d="M72,228 H150 V244"/>
+
+  <rect class="pane" x="24" y="246" width="118" height="52" rx="6"/>
+  <text class="t-box"   x="34" y="266">Leaf</text>
+  <text class="t-mono8" x="34" y="282">kind: "table"</text>
+  <text class="t-mono8" x="34" y="294">id: 7</text>
+
+  <rect class="mw" x="150" y="246" width="118" height="52" rx="6"/>
+  <text class="t-box"  x="160" y="266">Split — Rows</text>
+  <text class="t-note" x="160" y="282">nested as deep as</text>
+  <text class="t-note" x="160" y="294">the operator likes</text>
+
+  <path class="tree" d="M209,300 V316 H186 V332"/>
+  <path class="tree" d="M209,316 H240 V332"/>
+
+  <rect class="pane" x="150" y="334" width="72" height="46" rx="6"/>
+  <text class="t-box"   x="158" y="352">Leaf</text>
+  <text class="t-mono8" x="158" y="368">health</text>
+
+  <rect class="pane" x="230" y="334" width="72" height="46" rx="6"/>
+  <text class="t-box"   x="238" y="352">Leaf</text>
+  <text class="t-mono8" x="238" y="368">perf</text>
+
+  <rect class="note" x="24" y="396" width="284" height="118" rx="6"/>
+  <text class="t-box"  x="34" y="416">Splits — Rows · Cols · Tabbed · Stacked</text>
+  <text class="t-note" x="34" y="434">Children carry weights that always renormalise to 1, so a</text>
+  <text class="t-note" x="34" y="446">resize cannot leave the tree unable to fill its area.</text>
+  <text class="t-note" x="34" y="464">A leaf is a `WidgetSpec`: a KIND string plus a config map.</text>
+  <text class="t-note" x="34" y="476">kind.rs is the only place the placeable kinds are listed —</text>
+  <text class="t-note" x="34" y="488">the picker, the finder, `:` commands and the renderer's</text>
+  <text class="t-note" x="34" y="500">"no producer" message all read that one array.</text>
+
+  <rect class="disk" x="24" y="530" width="284" height="140" rx="6"/>
+  <text class="t-box"  x="34" y="550">tree.json — the layout file</text>
+  <text class="t-note" x="34" y="568">SAVED: the tree, weights, which workspace and pane had</text>
+  <text class="t-note" x="34" y="580">focus, every pane's config map, the floats and their</text>
+  <text class="t-note" x="34" y="592">placements, and each table's column order.</text>
+  <text class="t-note" x="34" y="610">NOT saved: anything transient — the cursor, an open menu,</text>
+  <text class="t-note" x="34" y="622">a half-typed search, the selection. Restoring a mode the</text>
+  <text class="t-note" x="34" y="634">operator cannot see is worse than restoring nothing.</text>
+  <text class="t-note" x="34" y="652">Written atomically through a uniquely-named staging file,</text>
+  <text class="t-note" x="34" y="664">so two writers cannot unlink each other's.</text>
+
+  <!-- ================= 2 · the floats ================= -->
+  <text class="t-sect" x="336" y="396">2 · AND A SECOND LAYER ON TOP</text>
+
+  <rect class="pane" x="336" y="406" width="296" height="108" rx="6"/>
+  <text class="t-box"  x="346" y="426">App.floats — drawn AFTER the tree</text>
+  <text class="t-note" x="346" y="444">Draw order IS z-order, and the hit boxes are appended in</text>
+  <text class="t-note" x="346" y="456">the same order, so a click resolved from the END finds</text>
+  <text class="t-note" x="346" y="468">the topmost float before the pane it covers.</text>
+  <text class="t-note" x="346" y="486">A float holds a whole TILE, not a pane: `alt-v` inside one</text>
+  <text class="t-note" x="346" y="498">splits it. Anything resolved against "the focused layer"</text>
+  <text class="t-note" x="346" y="510">must ask `focused_layer()`, never `self.tree`.</text>
+
+  <rect class="err" x="336" y="530" width="296" height="140" rx="6"/>
+  <text class="t-box"  x="346" y="550">THE TRAP THIS LAYER SETS</text>
+  <text class="t-note" x="346" y="568">A container selected with `focus parent` and then floated</text>
+  <text class="t-note" x="346" y="580">with `alt-space` is STILL the selection: the level is</text>
+  <text class="t-note" x="346" y="592">still `container`, so bare h/j/k/l still move it and</text>
+  <text class="t-note" x="346" y="604">v/b/w/s/e still rewrite that container's layout.</text>
+  <text class="t-note" x="346" y="622">Resolved against the tiling tree alone, the double frame</text>
+  <text class="t-note" x="346" y="634">was then drawn NOWHERE — a mode with nothing on screen</text>
+  <text class="t-note" x="346" y="646">to say it is on. Every "which tile is this" question goes</text>
+  <text class="t-note" x="346" y="658">through the focused LAYER for exactly this reason.</text>
+
+  <!-- ================= 3 · per-pane state ================= -->
+  <text class="t-sect" x="336" y="76">3 · WHAT HANGS OFF A LEAF — KEYED BY ITS ID</text>
+
+  <path class="edge-d" d="M144,272 H332"/>
+  <text class="t-edge mid" x="238" y="266">id 7</text>
+
+  <rect class="data" x="336" y="86" width="296" height="180" rx="6"/>
+  <text class="t-box"   x="346" y="106">App maps, every one keyed by pane id</text>
+  <text class="t-mono8" x="346" y="126">grids        the Grid — cursor, filters, columns</text>
+  <text class="t-mono8" x="346" y="140">configs      an open config editor's state</text>
+  <text class="t-mono8" x="346" y="154">pane_scroll  for widgets with no Grid</text>
+  <text class="t-mono8" x="346" y="168">col_undo     bounded column-order history</text>
+  <text class="t-note"  x="346" y="188">Ids come from a monotonic counter and are NEVER reused,</text>
+  <text class="t-note"  x="346" y="200">so an entry left behind by a closed pane is a leak that</text>
+  <text class="t-note"  x="346" y="212">nothing would ever look at or remove — in a process this</text>
+  <text class="t-note"  x="346" y="224">console is meant to run for weeks.</text>
+  <text class="t-note"  x="346" y="244" font-weight="bold">reconcile_pane_state prunes them TOGETHER, and a class</text>
+  <text class="t-note"  x="346" y="256" font-weight="bold">test fails if a new map is added and forgotten.</text>
+
+  <rect class="reg" x="336" y="286" width="296" height="94" rx="6"/>
+  <text class="t-box"  x="346" y="306">SINGLE SLOTS — at most one, anywhere</text>
+  <text class="t-mono8" x="346" y="326">row_menu · topic_pick · entered · selected</text>
+  <text class="t-note" x="346" y="346">Each has a `reconcile_*` that closes it when its pane</text>
+  <text class="t-note" x="346" y="358">loses the focus. Two config panes once shared one slot,</text>
+  <text class="t-note" x="346" y="370">so keys reached the editor the operator was not looking at.</text>
+
+  <!-- ================= 4 · what a pane draws ================= -->
+  <text class="t-sect" x="660" y="76">4 · WHAT A PANE PUTS ON SCREEN</text>
+
+  <rect class="pane" x="660" y="86" width="516" height="128" rx="6"/>
+  <text class="t-box"  x="670" y="106">the body — one of four things</text>
+  <text class="t-note" x="670" y="124">· ROWS from a feed, if the pane's kind takes one (today: `table`). Columns from the</text>
+  <text class="t-note" x="670" y="136">  manifest, rows from the bus, drawn by the pane's own Grid.</text>
+  <text class="t-note" x="670" y="154">· A REASON, if it named a topic and did not get it — which of "no node", "a node</text>
+  <text class="t-note" x="670" y="166">  producing nothing" and "several to choose from" it is, and the key that fixes it.</text>
+  <text class="t-note" x="670" y="184">· A PLACEHOLDER, for a kind with no producer yet — `health` and `perf` today.</text>
+  <text class="t-note" x="670" y="202">· AN ERROR, in the console's error colour, for a kind this build does not know.</text>
+
+  <rect class="reg" x="660" y="234" width="516" height="124" rx="6"/>
+  <text class="t-box"  x="670" y="254">the config editor — a WIDGET in the pane, not an overlay</text>
+  <text class="t-note" x="670" y="272">Opened with `alt-c` on the pane it configures. Its tabs and forms are GENERATED from</text>
+  <text class="t-note" x="670" y="284">the chosen node's manifest — SOURCE, PARAMS, FILTERS, ALERTS, ACTIONS, KEYMAP — so a</text>
+  <text class="t-note" x="670" y="296">node the console has never heard of gets a settings form for free.</text>
+  <text class="t-note" x="670" y="314">Being a widget rather than an overlay is the whole design: the pane it is drawn in can</text>
+  <text class="t-note" x="670" y="326">still be zoomed, moved, split or closed while it is open. An editor you cannot manage</text>
+  <text class="t-note" x="670" y="338">as a pane is an overlay wearing a pane's clothes — and it was one, once.</text>
+  <text class="t-note" x="670" y="352">Every rule list it draws, counts and deletes from is ONE list, in edit order.</text>
+
+  <rect class="pane" x="660" y="378" width="516" height="106" rx="6"/>
+  <text class="t-box"  x="670" y="398">the row menu — a dropdown ON the row, at its right edge</text>
+  <text class="t-note" x="670" y="416">Anchored where the cursor row is DRAWN, not at its index in the list: the two agree</text>
+  <text class="t-note" x="670" y="428">only until the pane scrolls, and on the index it slid off the pane entirely — owning</text>
+  <text class="t-note" x="670" y="440">the keyboard with nothing on screen to dismiss.</text>
+  <text class="t-note" x="670" y="458">Esc leaves exactly ONE level: form → menu → cursor. Three levels, one key, no surprises.</text>
+  <text class="t-note" x="670" y="476">The same `ui::dropdown` + `ui::Menu` the source picker and the topic picker use.</text>
+
+  <rect class="note" x="660" y="504" width="516" height="166" rx="6"/>
+  <text class="t-box"  x="670" y="524">WHY THE WINDOW MANAGER IS THE PRODUCT</text>
+  <text class="t-note" x="670" y="542">The console does not ship "a positions screen" and "an orders screen". It ships panes</text>
+  <text class="t-note" x="670" y="554">and a way to arrange them, and the operator builds the terminal they want — the same</text>
+  <text class="t-note" x="670" y="566">bet i3 makes about a desktop. That is why the tree is pure data with every operation</text>
+  <text class="t-note" x="670" y="578">as a method on it, why the keys are a rebindable trie rather than a `match`, and why</text>
+  <text class="t-note" x="670" y="590">a data source is a process with a manifest rather than a compiled-in widget.</text>
+  <text class="t-note" x="670" y="610">The cost is that everything must survive being arranged in ways nobody anticipated:</text>
+  <text class="t-note" x="670" y="622">two panes on the same feed, a config editor inside a float, a menu open on a pane</text>
+  <text class="t-note" x="670" y="634">that is about to lose the focus. Nearly every defect this crate has fixed was one of</text>
+  <text class="t-note" x="670" y="646">those combinations — which is why the tests that matter here are CLASS tests, walking</text>
+  <text class="t-note" x="670" y="658">every variant, rather than one more case added to a list.</text>
+
+  <!-- ================= legend ================= -->
+  <text class="t-sect" x="28" y="700">LEGEND</text>
+
+  <rect class="bus"  x="30"  y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="50"  y="720">the root</text>
+  <rect class="mw"   x="130" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="150" y="720">a container</text>
+  <rect class="pane" x="240" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="260" y="720">a pane and what it draws</text>
+  <rect class="data" x="410" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="430" y="720">per-pane state</text>
+  <rect class="reg"  x="540" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="560" y="720">manifest-driven UI</text>
+  <rect class="disk" x="680" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="700" y="720">on disk</text>
+  <rect class="err"  x="780" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="800" y="720">a trap this shape sets</text>
+  <rect class="note" x="940" y="710" width="14" height="12" rx="2"/>
+  <text class="t-note" x="960" y="720">note</text>
+</svg>
