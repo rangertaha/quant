@@ -58,6 +58,16 @@ pub const SERIES_CAP: usize = 2_000;
 /// log at all; only a declared `window` opts in.
 pub const LOG_CAP: usize = 5_000;
 
+/// How many TOPICS the bus will hold, over every node.
+///
+/// A topic is one node's one measurement, so this is generous: a dozen nodes
+/// declaring a dozen kinds of reading each is well inside it. It exists because
+/// nothing ever removes a topic — a node that re-declares under a new
+/// measurement per point (an id in the measurement name, a wedged template)
+/// grew the map until the console died, each topic holding up to
+/// [`SERIES_CAP`] series of its own.
+pub const TOPIC_CAP: usize = 256;
+
 /// Why a point did not land.
 ///
 /// Refused, counted and reportable — never silently discarded. A feed that is
@@ -74,6 +84,13 @@ pub enum Refused {
     SeriesFull { max: usize },
     /// A point arrived for a topic with no manifest.
     Undeclared,
+    /// The bus already holds as many topics as it may.
+    ///
+    /// Refused for the same reason as [`Refused::SeriesFull`], one level up: a
+    /// manifest names a MEASUREMENT, and a node re-declaring under a fresh name
+    /// each time — an id or a timestamp in the measurement — adds a topic that
+    /// nothing ever removes, each free to hold `SERIES_CAP` series of its own.
+    TopicsFull { max: usize },
 }
 
 impl std::fmt::Display for Refused {
@@ -91,6 +108,12 @@ impl std::fmt::Display for Refused {
             Refused::Undeclared => {
                 write!(f, "no schema has been declared for this topic")
             }
+            Refused::TopicsFull { max } => write!(
+                f,
+                "the bus already holds {max} topics — a measurement names a \
+                 KIND of reading, not one of them; a new name per point is \
+                 unbounded topics"
+            ),
         }
     }
 }
@@ -316,6 +339,9 @@ impl Bus {
             return Err(Refused::Guarded(schema.measurement));
         }
         let topic = format!("{node}.{}", schema.measurement);
+        if !self.topics.contains_key(&topic) && self.topics.len() >= TOPIC_CAP {
+            return Err(Refused::TopicsFull { max: TOPIC_CAP });
+        }
         match self.topics.get(&topic) {
             Some(t) if t.schema == schema => {}
             // A CHANGED schema reshapes the topic. The retained points were
@@ -395,6 +421,38 @@ mod tests {
         let s = schema(RetainMode::Last, None);
         s.decode_point(&json!({"tags":{"symbol":sym},"fields":{"last":last}}))
             .expect("decodes")
+    }
+
+    /// **The bus holds a bounded number of TOPICS.**
+    ///
+    /// A topic is never removed, so a node re-declaring under a fresh
+    /// measurement each time — an id in the name, a wedged template — grew the
+    /// map until the console died, each topic free to hold `SERIES_CAP` series
+    /// of its own. Refused with a reason, like a topic that is out of series:
+    /// the operator is told their measurement names are unbounded rather than
+    /// watching memory climb.
+    #[test]
+    fn the_bus_refuses_a_topic_past_the_cap() {
+        let mut bus = Bus::new();
+        let of = |m: &str| -> Schema {
+            serde_json::from_value(serde_json::json!({
+                "measurement": m,
+                "tags": [{"id": "symbol"}],
+                "fields": [{"id": "px", "type": "decimal"}],
+            }))
+            .expect("a well-formed schema")
+        };
+        for i in 0..TOPIC_CAP {
+            bus.declare("gen", of(&format!("m{i}"))).expect("landed");
+        }
+        let over = bus.declare("gen", of("one_too_many"));
+        assert!(
+            matches!(over, Err(Refused::TopicsFull { max }) if max == TOPIC_CAP),
+            "the cap did not hold: {over:?}"
+        );
+        // And a topic already declared is still re-declarable at the cap —
+        // refusing that would stop a running node reshaping its own manifest.
+        assert!(bus.declare("gen", of("m0")).is_ok(), "an existing topic");
     }
 
     #[test]
