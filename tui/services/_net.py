@@ -61,6 +61,9 @@ class WebSocket:
     """
 
     def __init__(self, url: str, timeout: float = 30.0):
+        # How long a half-read frame may stall before the connection is called
+        # broken. Not the caller's read timeout — see `recv_text`.
+        self.frame_timeout = timeout
         u = urllib.parse.urlparse(url)
         if u.scheme not in ("ws", "wss"):
             raise WebSocketError(f"not a websocket url: {url}")
@@ -99,6 +102,9 @@ class WebSocket:
         if "101" not in status:
             raise WebSocketError(f"handshake refused: {status}")
         self._buf = buf.split(b"\r\n\r\n", 1)[1]
+        # Fragments of a message still being assembled. ON THE CONNECTION, not
+        # in `recv_text` — see its note about timeouts.
+        self._parts: list[bytes] = []
 
     def _read(self, n: int) -> bytes:
         while len(self._buf) < n:
@@ -133,39 +139,65 @@ class WebSocket:
         Control frames are answered here and never returned: a `ping` gets its
         `pong`, and a `close` ends the connection. A caller that had to know
         about them would be a caller re-implementing this.
+
+        **The timeout applies to WAITING FOR A FRAME, never to reading one.**
+        Callers pass a short timeout so they can answer stdin on a quiet market,
+        which means the timeout lands in the middle of a frame regularly. It
+        used to guard only the two header bytes: a timeout while reading the
+        PAYLOAD escaped as a bare `TimeoutError` — past every `except socket.
+        timeout` a caller had written — with the header already consumed, so the
+        next call read two bytes of payload as a header and every frame after it
+        was garbage. Once a header is in hand the frame is read WHOLE, and a
+        server that stalls mid-frame is a broken connection, reported as one.
+
+        Fragments live on the CONNECTION. Held in a local, a timeout between two
+        fragments of one message discarded what had arrived so far and the
+        message was silently delivered truncated — its first half missing.
         """
-        self.sock.settimeout(timeout)
-        parts: list[bytes] = []
         while True:
+            # Waiting for the next frame: the caller's timeout. `_read` consumes
+            # nothing until it has all `n` bytes, so a timeout here leaves the
+            # stream exactly where it was.
+            self.sock.settimeout(timeout)
             try:
                 b0, b1 = self._read(2)
             except (socket.timeout, TimeoutError):
                 return None
             except OSError as e:
                 raise WebSocketError(str(e)) from e
-            fin, op = b0 & 0x80, b0 & 0x0F
-            n = b1 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._read(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._read(8))[0]
-            payload = self._read(n) if n else b""
 
-            if op == 0x8:  # close
-                raise WebSocketError("server closed the connection")
-            if op == 0x9:  # ping -> pong, same payload
-                frame = bytearray([0x8A, 0x80 | len(payload)])
-                mask = os.urandom(4)
-                frame += mask
-                self.sock.sendall(
-                    bytes(frame) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-                )
-                continue
-            if op == 0xA:  # pong
-                continue
-            parts.append(payload)
+            # The header is consumed — from here the frame must be read whole.
+            self.sock.settimeout(self.frame_timeout)
+            try:
+                fin, op = b0 & 0x80, b0 & 0x0F
+                n = b1 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", self._read(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", self._read(8))[0]
+                payload = self._read(n) if n else b""
+
+                if op == 0x8:  # close
+                    raise WebSocketError("server closed the connection")
+                if op == 0x9:  # ping -> pong, same payload
+                    frame = bytearray([0x8A, 0x80 | len(payload)])
+                    mask = os.urandom(4)
+                    frame += mask
+                    self.sock.sendall(
+                        bytes(frame) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                    )
+                    continue
+                if op == 0xA:  # pong
+                    continue
+            except (socket.timeout, TimeoutError) as e:
+                raise WebSocketError("stalled part way through a frame") from e
+            except OSError as e:
+                raise WebSocketError(str(e)) from e
+
+            self._parts.append(payload)
             if fin:
-                return b"".join(parts).decode("utf-8", "replace")
+                whole, self._parts = b"".join(self._parts), []
+                return whole.decode("utf-8", "replace")
 
     def close(self) -> None:
         try:

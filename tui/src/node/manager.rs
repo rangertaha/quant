@@ -1149,6 +1149,47 @@ mod tests {
         p.is_file().then_some(p)
     }
 
+    /// **The bundled services pass their own tests.**
+    ///
+    /// Everything in `services/` is stdlib-only and standalone, so there is
+    /// nowhere in this crate to put a test of the two hardest things in it —
+    /// the stdin reader and the websocket framing — and both had a defect that
+    /// only appeared against a real pipe and a real socket. `_selftest.py`
+    /// holds those tests; running it HERE is what makes them part of the gate
+    /// rather than a script nobody remembers to run.
+    ///
+    /// Skipped where python or the file is absent, and SAYS it skipped.
+    #[test]
+    fn the_services_pass_their_own_self_test() {
+        if !have_python() {
+            eprintln!("SKIPPED: no python3 on this machine");
+            return;
+        }
+        let Some(script) = service("_selftest") else {
+            eprintln!("SKIPPED: services/_selftest.py is not there");
+            return;
+        };
+        let out = std::process::Command::new("python3")
+            .arg(&script)
+            .output()
+            .expect("python3 ran");
+        assert!(
+            out.status.success(),
+            "the services' own tests failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Is there a python to run the bundled services with?
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
     /// **The bundled generators really feed the bus, run by the real manager.**
     ///
     /// The one test that would have caught the whole problem this work started
@@ -1166,13 +1207,7 @@ mod tests {
     /// test that silently passes when it did not run is worse than no test.
     #[test]
     fn the_bundled_services_land_real_points_on_the_bus() {
-        let ok = std::process::Command::new("python3")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
+        if !have_python() {
             eprintln!("SKIPPED: no python3 on this machine");
             return;
         }
