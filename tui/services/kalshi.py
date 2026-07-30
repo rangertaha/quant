@@ -48,13 +48,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import selectors
 import sys
 import time
 from dataclasses import dataclass, field
 
 from _net import get_json
-from _wire import decode, note
+from _wire import Commands, decode, note
 
 # --- the venue ---------------------------------------------------------------
 
@@ -373,29 +372,18 @@ def main() -> int:
 
     # stdin is watched, never blocked on. A service that stops producing while
     # it waits for a command it may never get is a service that looks hung.
-    sel = selectors.DefaultSelector()
-    stdin_open = False
-    try:
-        sel.register(sys.stdin, selectors.EVENT_READ)
-        stdin_open = True
-    except (ValueError, OSError):
-        note("no stdin — running without a control channel")
+    # `Commands` is the shared reader — see `_wire.Commands`.
+    cmds = Commands()
 
     fails = 0
     try:
         while True:
-            if stdin_open:
-                for key, _ in sel.select(timeout=0):
-                    line = key.fileobj.readline()
-                    if not line:
-                        sel.unregister(sys.stdin)
-                        stdin_open = False
-                        break
-                    if handle(line, ctl):
-                        try:
-                            ctl.tickers = discover(ctl)
-                        except Exception as e:  # noqa: BLE001
-                            note(f"rediscovery failed: {e}")
+            for line in cmds.poll():
+                if handle(line, ctl):
+                    try:
+                        ctl.tickers = discover(ctl)
+                    except Exception as e:  # noqa: BLE001
+                        note(f"rediscovery failed: {e}")
 
             if ctl.paused:
                 time.sleep(0.1)
@@ -418,8 +406,6 @@ def main() -> int:
             time.sleep(ctl.rate)
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
-    finally:
-        sel.close()
 
 
 if __name__ == "__main__":

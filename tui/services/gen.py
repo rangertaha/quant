@@ -62,12 +62,11 @@ import argparse
 import json
 import math
 import random
-import selectors
 import sys
 import time
 from dataclasses import dataclass, field
 
-from _wire import decode
+from _wire import Commands, decode
 
 # --- the world -------------------------------------------------------------
 
@@ -753,6 +752,17 @@ def main() -> int:
     ctl = Control(rate=max(0.1, args.rate), only=args.only, seed=seed)
     ctl.universe = build_universe(max(1, args.count), rng)
 
+    # ARGV IS VALIDATED THE WAY THE COMMAND IS. `only` from stdin checks the
+    # class against the declared set and says so; `--only` did not, so an
+    # unknown class was accepted and then matched NOTHING — and the tick loop
+    # `continue`s past an instrument it is filtering out, with no sleep on that
+    # path. The result was a service pinning a core at 100% forever, publishing
+    # nothing, with no reason anywhere on screen.
+    if ctl.only is not None:
+        known = {c for c, _ in CLASSES}
+        if ctl.only not in known:
+            note(f"--only: unknown class {ctl.only!r} — one of {sorted(known)}")
+            return 2
     classes = sorted({i.asset_class for i in ctl.universe})
     ccys = sorted({i.currency for i in ctl.universe})
     note(f"gen: {len(ctl.universe)} instruments · seed {seed} · "
@@ -765,33 +775,34 @@ def main() -> int:
     print(envelope("schema", SCHEMA), flush=True)
 
     if args.once:
-        for inst in ctl.universe:
-            print(envelope("tick", step(inst, rng, 1.0)), flush=False)
-        sys.stdout.flush()
+        # `--only` applies HERE TOO. It did not, so the one-shot mode a test or
+        # a `| quantui validate` uses emitted every class while the streaming
+        # mode emitted one — the same flag meaning two things.
+        #
+        # And a closed pipe is not an error: `--once | head` is the ordinary way
+        # to look at this, and it printed a traceback every time.
+        try:
+            for inst in ctl.universe:
+                if ctl.only and inst.asset_class != ctl.only:
+                    continue
+                print(envelope("tick", step(inst, rng, 1.0)), flush=False)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            pass
         return 0
 
     # stdin is watched, never blocked on. A service that stops producing while
     # it waits for a command it may never get is a service that looks hung.
-    sel = selectors.DefaultSelector()
-    stdin_open = False
-    try:
-        sel.register(sys.stdin, selectors.EVENT_READ)
-        stdin_open = True
-    except (ValueError, OSError):
-        note("no stdin — running without a control channel")
+    # `Commands` is the shared reader — see `_wire.Commands` for why it does not
+    # use `readline`.
+    cmds = Commands()
 
     i = 0
     last = time.monotonic()
     try:
         while True:
-            if stdin_open:
-                for key, _ in sel.select(timeout=0):
-                    line = key.fileobj.readline()
-                    if not line:            # EOF: the manager closed the pipe
-                        sel.unregister(sys.stdin)
-                        stdin_open = False
-                        break
-                    handle(line, ctl, rng)
+            for line in cmds.poll():
+                handle(line, ctl, rng)
 
             now = time.monotonic()
             dt, last = now - last, now
@@ -815,8 +826,6 @@ def main() -> int:
     except (BrokenPipeError, KeyboardInterrupt):
         # The manager went away. Not an error, and not worth a traceback.
         return 0
-    finally:
-        sel.close()
 
 
 if __name__ == "__main__":

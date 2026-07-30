@@ -45,17 +45,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import selectors
 import sys
 import time
 from dataclasses import dataclass, field
 
 from _net import WebSocket, WebSocketError, get_json
-from _wire import decode, note
+from _wire import Commands, decode, note
 
 # --- the venue ---------------------------------------------------------------
 
 WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+
+# How long a connection must last to count as HEALTHY, in seconds. A socket that
+# streamed for this long and then dropped is a routine disconnect, not a venue
+# refusing us, so the next attempt starts from the bottom of the backoff again.
+HEALTHY_AFTER = 60.0
 GAMMA = "https://gamma-api.polymarket.com/markets"
 
 MEASUREMENT = "polymarket"
@@ -312,33 +316,24 @@ def handle(line: str, ctl: Control) -> bool:
 # --- the loop ----------------------------------------------------------------
 
 
-def run_once(ctl: Control, tokens: list[Token]) -> int:
-    """One websocket connection, until it drops. Returns updates published."""
+def run_once(ctl: Control, tokens: list[Token], cmds: Commands) -> int:
+    """One websocket connection, until it drops. Returns updates published.
+
+    `cmds` is the control channel and OUTLIVES the connection: a reader made
+    per connection would drop whatever the console had already written into
+    its buffer when the socket dropped.
+    """
     books: dict[str, Book] = {t.token_id: Book() for t in tokens}
     ws = WebSocket(WS_URL)
     try:
         ws.send(json.dumps({"assets_ids": [t.token_id for t in tokens], "type": "market"}))
         note(f"subscribed to {len(tokens)} token(s)")
 
-        sel = selectors.DefaultSelector()
-        stdin_open = False
-        try:
-            sel.register(sys.stdin, selectors.EVENT_READ)
-            stdin_open = True
-        except (ValueError, OSError):
-            note("no stdin — running without a control channel")
-
         published = 0
         while True:
-            if stdin_open:
-                for key, _ in sel.select(timeout=0):
-                    line = key.fileobj.readline()
-                    if not line:
-                        sel.unregister(sys.stdin)
-                        stdin_open = False
-                        break
-                    if handle(line, ctl):
-                        return published  # rebuild the subscription
+            for line in cmds.poll():
+                if handle(line, ctl):
+                    return published  # rebuild the subscription
 
             # A short read timeout so stdin is answered on a quiet market. A
             # service that blocks forever waiting for a tick cannot be paused.
@@ -455,9 +450,11 @@ def main() -> int:
     # on the first one would need a supervisor restart to come back — which
     # loses the subscription and the books with it.
     delay = 1.0
+    cmds = Commands()
     while True:
+        started = time.monotonic()
         try:
-            run_once(ctl, tokens)
+            run_once(ctl, tokens, cmds)
             delay = 1.0
         except WebSocketError as e:
             note(f"disconnected: {e}")
@@ -465,6 +462,14 @@ def main() -> int:
             return 0
         except Exception as e:  # noqa: BLE001
             note(f"stream error: {e}")
+        # A CONNECTION THAT WORKED CLEARS THE BACKOFF. Without this the delay
+        # only ever grew: an hour of clean streaming followed by a routine
+        # disconnect waited as long as the tenth failure in a row, so a feed
+        # that had been healthy all day came back thirty seconds late every
+        # time. Reset on health, not on the exception, because a connection
+        # that dies during the handshake is exactly what the backoff is for.
+        if time.monotonic() - started >= HEALTHY_AFTER:
+            delay = 1.0
         try:
             time.sleep(delay)
             delay = min(30.0, delay * 2)

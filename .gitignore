@@ -81,3 +81,10 @@ desktop.ini
 
 # Filled-in Polymarket credentials (from polymarket.env.example) — never commit.
 polymarket.env
+
+# ---- Python ------------------------------------------------------------------
+# The bundled services (tui/services/) are stdlib-only scripts; their bytecode
+# cache is a build artefact of whatever interpreter last ran them and was once
+# committed by accident.
+__pycache__/
+*.py[cod]

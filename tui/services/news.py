@@ -31,13 +31,12 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import selectors
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from _wire import decode
+from _wire import Commands, decode
 
 # --- the world -------------------------------------------------------------
 
@@ -437,6 +436,19 @@ def main() -> int:
     ctl = Control(rate=max(0.01, args.rate), slant=args.slant,
                   asset=args.asset.upper() if args.asset else None, seed=seed)
 
+    # ARGV IS VALIDATED THE WAY THE COMMANDS ARE. The `slant` and `asset`
+    # commands check what they are given and say so; `--slant`/`--asset` did
+    # not, so an unknown value was accepted and then matched nothing — and the
+    # loop `continue`s past a filtered draw without sleeping, so the service
+    # pinned a core at 100% forever and published nothing.
+    if ctl.slant is not None and ctl.slant not in BANDS:
+        note(f"--slant: unknown {ctl.slant!r} — {' / '.join(sorted(BANDS))}")
+        return 2
+    if ctl.asset is not None and ctl.asset not in {a for a, _ in ASSETS}:
+        known = sorted({a for a, _ in ASSETS})
+        note(f"--asset: unknown {ctl.asset!r} — try one of {known[:6]}…")
+        return 2
+
     note(f"news: seed {seed} · {len(STORIES)} stories · {len(ASSETS)} assets · "
          f"{len(SOURCES)} sources · topics {TOPICS}")
 
@@ -450,24 +462,13 @@ def main() -> int:
         sys.stdout.flush()
         return 0
 
-    sel = selectors.DefaultSelector()
-    stdin_open = False
-    try:
-        sel.register(sys.stdin, selectors.EVENT_READ)
-        stdin_open = True
-    except (ValueError, OSError):
-        note("no stdin — running without a control channel")
+    # `Commands` is the shared reader — see `_wire.Commands`.
+    cmds = Commands()
 
     try:
         while True:
-            if stdin_open:
-                for key, _ in sel.select(timeout=0):
-                    line = key.fileobj.readline()
-                    if not line:
-                        sel.unregister(sys.stdin)
-                        stdin_open = False
-                        break
-                    handle(line, ctl, rng)
+            for line in cmds.poll():
+                handle(line, ctl, rng)
 
             if ctl.paused and not ctl.backlog:
                 time.sleep(0.05)

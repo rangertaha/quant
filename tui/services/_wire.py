@@ -21,6 +21,8 @@ on the machine where it matters.
 from __future__ import annotations
 
 import json
+import os
+import select
 import sys
 
 
@@ -73,3 +75,76 @@ def decode(line: str) -> list[str]:
     # same action declaration.
     params = (env.get("data") or {}).get("params") or {}
     return [event] + [str(v) for v in params.values()]
+
+
+# The most a peer may leave un-newlined before it is cut loose. One inbound line
+# is a command envelope; a megabyte is far past that and far short of what a
+# wedged writer can cost.
+MAX_LINE = 1 << 20
+
+
+class Commands:
+    """Every command waiting on stdin, without ever blocking on it.
+
+    **Four scripts had this loop and all four had the same defect.** They
+    registered `sys.stdin` with `selectors` and called `readline()` when it went
+    readable — but `select` reports on the FILE DESCRIPTOR, while `readline()`
+    pulls a whole chunk into Python's own buffer and returns the first line of
+    it. The rest sits in that buffer, where the fd looks idle and `select` never
+    fires again. Two commands delivered in one write — which is exactly what the
+    console does, sending the stored config on start and an operator's action
+    immediately after — left the second stranded until something unrelated
+    happened to arrive.
+
+    So the fd is read directly and the line splitting is done here. `poll`
+    returns every COMPLETE line it has and never blocks; `closed` goes true at
+    EOF, which is how a script knows its control channel has gone.
+
+    Lives in `_wire` for the reason the module exists: how an inbound line is
+    read is not a per-script decision.
+    """
+
+    def __init__(self, fd: int = 0) -> None:
+        self.fd = fd
+        self.buf = ""
+        self.closed = False
+        try:
+            os.fstat(fd)
+        except OSError:
+            self.closed = True
+            note("no stdin — running without a control channel")
+
+    def poll(self) -> list[str]:
+        """Every whole line waiting right now."""
+        if self.closed:
+            return []
+        while True:
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0)
+            except (OSError, ValueError):
+                self.closed = True
+                break
+            if not ready:
+                break
+            try:
+                chunk = os.read(self.fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                self.closed = True
+                break
+            if not chunk:  # EOF — the manager closed the pipe
+                self.closed = True
+                break
+            self.buf += chunk.decode("utf-8", "replace")
+            if len(self.buf) > MAX_LINE:
+                # A writer that never sends a newline is not a control channel.
+                # Dropped with a reason rather than grown until the process is
+                # killed for it.
+                note(f"dropped {len(self.buf)} bytes with no newline in them")
+                self.buf = ""
+        out = []
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            out.append(line)
+        return out
