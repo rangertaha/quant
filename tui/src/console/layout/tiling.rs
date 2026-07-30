@@ -1758,6 +1758,7 @@ impl App {
         // `Owner::None`, and the operator's first keystroke into a freshly
         // placed editor would be a window-manager shortcut instead.
         self.reconcile_configs();
+        self.reconcile_pane_state();
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
         self.reconcile_entered();
@@ -2529,6 +2530,50 @@ impl App {
             walk(&f.tile, &mut out);
         }
         out
+    }
+
+    /// Every pane in the tree and the floating layer.
+    fn all_panes(&self) -> Vec<u64> {
+        fn walk(t: &Tile, out: &mut Vec<u64>) {
+            match t {
+                Tile::Leaf { id, .. } => out.push(*id),
+                Tile::Split { children, .. } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.tree, &mut out);
+        for f in &self.floats {
+            walk(&f.tile, &mut out);
+        }
+        out
+    }
+
+    /// Drop per-pane state belonging to panes that are gone.
+    ///
+    /// **A map keyed by pane id must be pruned with the panes.** Ids come from
+    /// a monotonic counter and are never reused, so every closed pane left an
+    /// entry in `pane_scroll`, `pane_cursor`, `pane_col` and `col_undo` that
+    /// nothing would ever look at again and nothing would ever remove. In a
+    /// process this codebase says runs for weeks, opening and closing panes is
+    /// ordinary work, and `col_undo` leaks up to `COL_UNDO_CAP` column orders
+    /// per pane on top of it.
+    ///
+    /// `configs` had this rule and the four that came after it did not — which
+    /// is the shape of the mistake rather than any one of them being careless.
+    /// They are pruned together HERE so there is one place to add the next one,
+    /// and `every_per_pane_map_is_pruned_when_its_pane_closes` fails if a map is
+    /// added and forgotten.
+    fn reconcile_pane_state(&mut self) {
+        let live = self.all_panes();
+        let keep = |id: &u64| live.contains(id);
+        self.pane_scroll.retain(|id, _| keep(id));
+        self.pane_cursor.retain(|id, _| keep(id));
+        self.pane_col.retain(|id, _| keep(id));
+        self.col_undo.retain(|id, _| keep(id));
     }
 
     /// Bring [`App::configs`] back in line with the tree: **a state for every
@@ -5563,6 +5608,7 @@ impl App {
         // only when a pane really has the keyboard: a marker saying the arrows
         // will move it, in a pane an overlay has taken the keys from, is a lie
         // the operator acts on.
+        self.reconcile_pane_state();
         self.reconcile_row_menu();
         self.reconcile_topic_pick();
         self.reconcile_entered();
@@ -11349,6 +11395,82 @@ mod tests {
             app.status().0
         );
         assert_eq!(app.level(), "pane", "and it stayed at rest");
+    }
+
+    /// **Per-pane state is pruned when its pane closes.**
+    ///
+    /// Pane ids come from a monotonic counter and are never reused, so a map
+    /// keyed by one grows forever unless something removes the dead entries.
+    /// `configs` had that rule; `pane_scroll`, `pane_cursor`, `pane_col` and
+    /// `col_undo` were added afterwards and did not — which is the shape of the
+    /// mistake rather than any one of them being careless. In a process this
+    /// codebase says runs for weeks, opening and closing panes is ordinary
+    /// work.
+    ///
+    /// The assertion is on the WHOLE of the per-pane state rather than on the
+    /// four names, so a fifth map added without a prune fails here rather than
+    /// leaking quietly for a release.
+    #[test]
+    fn every_per_pane_map_is_pruned_when_its_pane_closes() {
+        use crate::node::schema::Schema;
+
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for k in ["a", "b"] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": k}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+
+        // Open a table pane, give every per-pane map a reason to hold an entry
+        // for it, then close it — twenty times, which is a quiet afternoon.
+        for _ in 0..20 {
+            app.tree
+                .add_widget(None, super::super::tile::WidgetSpec::new("table"));
+            let _ = frame(&mut app, 120, 20);
+            let pane = app.focused_pane().map(Tile::id).expect("the new pane");
+            app.handle_key(key(KeyCode::Char('i'), false));
+            app.handle_key(key(KeyCode::Char('j'), false)); // pane_cursor
+            app.handle_key(key(KeyCode::Char('l'), false)); // pane_col
+            app.handle_key(key(KeyCode::Char('d'), false));
+            app.handle_key(key(KeyCode::Char('d'), false)); // col_undo
+            app.pane_scroll.insert(pane, 3); // pane_scroll
+            app.close_focused_pane();
+            let _ = frame(&mut app, 120, 20);
+        }
+
+        let live = app.all_panes();
+        for (what, keys) in [
+            (
+                "pane_scroll",
+                app.pane_scroll.keys().copied().collect::<Vec<_>>(),
+            ),
+            ("pane_cursor", app.pane_cursor.keys().copied().collect()),
+            ("pane_col", app.pane_col.keys().copied().collect()),
+            ("col_undo", app.col_undo.keys().copied().collect()),
+            ("configs", app.configs.keys().copied().collect()),
+        ] {
+            let dead: Vec<u64> = keys.into_iter().filter(|k| !live.contains(k)).collect();
+            assert!(
+                dead.is_empty(),
+                "`{what}` still holds state for {} closed pane(s): {dead:?} — a map \
+                 keyed by pane id must be pruned with the panes",
+                dead.len()
+            );
+        }
     }
 
     /// **A direction key reaches a sibling TAB, as i3 does.**
