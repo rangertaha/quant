@@ -132,6 +132,38 @@ def test_recv_text_keeps_fragments_across_a_timeout() -> None:
     assert got[1:] == ["second"], f"the next message did not follow: {got!r}"
 
 
+def test_a_book_level_that_is_not_a_number_is_refused() -> None:
+    """A `price_change` with no `size` must not become a level.
+
+    The call site handed `str(ch.get("size"))`, so an absent size arrived as
+    the literal `"None"` — past every zero-sentinel, stored as a level, sent
+    out as a `decimal` field, and then fed to `max(..., key=float)`, which
+    raised out of the read loop and tore the connection down. A venue sending
+    one malformed change reconnected the feed.
+    """
+    from polymarket import Book
+
+    b = Book()
+    # BOTH SPELLINGS of the same missing value: the raw `None` the venue left
+    # out, and the `"None"` the call site used to make of it. The book refuses
+    # a level that is not a number whichever way it arrives, so no later change
+    # to how the message is read can put junk back in.
+    b.change(None, None, "BUY")
+    b.change("None", "None", "BUY")
+    b.change("0.51", "None", "BUY")
+    b.change("0.51", None, "BUY")
+    assert b.bids == {}, f"junk got into the book: {b.bids!r}"
+    b.change("0.49", "120", "BUY")
+    b.change("0.55", "80", "SELL")
+    assert b.best() == ("0.49", "120", "0.55", "80"), b.best()
+    # A zero size removes the level, as the venue means it to.
+    b.change("0.49", "0", "BUY")
+    assert b.bids == {}, b.bids
+    # And a snapshot keeps only the levels that are numbers.
+    b.snapshot({"bids": [{"price": "0.4", "size": "1"}, {"size": "3"}], "asks": []})
+    assert b.bids == {"0.4": "1"}, b.bids
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

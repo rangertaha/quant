@@ -146,6 +146,33 @@ class Token:
     question: str
 
 
+def _num(v: object) -> float | None:
+    """`v` as a float, or `None` when it is not one.
+
+    The venue's numbers arrive as strings and occasionally not at all. Every
+    level in a book goes through here on the way in, so nothing that cannot be
+    sorted or sent as a decimal is ever stored — `best()` sorts with
+    `key=float` and a single junk key takes the whole connection down.
+    """
+    try:
+        return float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _levels(raw: object) -> dict[str, str]:
+    """A snapshot's side, keeping only the levels that are numbers."""
+    out: dict[str, str] = {}
+    for lv in raw or []:
+        if not isinstance(lv, dict):
+            continue
+        price, size = lv.get("price"), lv.get("size")
+        if _num(price) is None or _num(size) is None:
+            continue
+        out[str(price)] = str(size)
+    return out
+
+
 @dataclass
 class Book:
     """A maintained order book for one token, in probability space.
@@ -161,17 +188,33 @@ class Book:
     tick: str = ""
 
     def snapshot(self, msg: dict) -> None:
-        self.bids = {lv["price"]: lv["size"] for lv in (msg.get("bids") or [])}
-        self.asks = {lv["price"]: lv["size"] for lv in (msg.get("asks") or [])}
+        self.bids = _levels(msg.get("bids"))
+        self.asks = _levels(msg.get("asks"))
         self.last = msg.get("last_trade_price") or self.last
         self.tick = msg.get("tick_size") or self.tick
 
-    def change(self, price: str, size: str, side: str) -> None:
+    def change(self, price: object, size: object, side: str) -> None:
+        """One level SET to `size`, or removed when that is zero or absent.
+
+        **A level that is not a number is not a level.** The caller used to
+        hand this `str(ch.get("size"))`, so a change with no `size` in it
+        arrived as the literal string `"None"` — which is not in any
+        zero-sentinel, so the level was SET to `"None"`. That string then went
+        out as a `decimal` field, and `best()` sorts levels with `key=float`,
+        so the next update raised `ValueError` out of the read loop, the
+        connection was torn down as a "stream error", and the feed reconnected
+        on every malformed message the venue happened to send.
+        """
         book = self.bids if side.upper() in ("BUY", "BID") else self.asks
-        if size in (None, "", "0", "0.0", "0.00"):
-            book.pop(price, None)
+        p = _num(price)
+        if p is None:
+            return
+        key = str(price)
+        n = _num(size)
+        if n is None or n == 0.0:
+            book.pop(key, None)
         else:
-            book[price] = size
+            book[key] = str(size)
 
     def best(self) -> tuple[str, str, str, str]:
         """Best bid, its size, best ask, its size — empty strings when a side is.
@@ -376,7 +419,7 @@ def emit(m: dict, ctl: Control, books: dict, tokens: list[Token]) -> int:
             tid = str(ch.get("asset_id") or m.get("asset_id") or "")
             if tid not in books:
                 continue
-            books[tid].change(str(ch.get("price")), str(ch.get("size")), str(ch.get("side") or ""))
+            books[tid].change(ch.get("price"), ch.get("size"), str(ch.get("side") or ""))
             touched.add(tid)
     else:
         return 0
@@ -475,8 +518,18 @@ def main() -> int:
             delay = min(30.0, delay * 2)
             # Re-discover on the way back: `watch` may have changed what is
             # wanted, and a market can close while the socket is down.
-            tokens = discover(ctl)
-            ctl.tokens = {t.token_id: t for t in tokens}
+            #
+            # AN EMPTY RESULT IS NOT AN ANSWER. Gamma returning nothing — a
+            # blip, a filter that matched nothing this minute — replaced a
+            # working token list with none, and the next connection subscribed
+            # to an empty set and sat there receiving nothing, for good. The
+            # last known list is kept and the next attempt tries again.
+            found = discover(ctl)
+            if found:
+                tokens = found
+                ctl.tokens = {t.token_id: t for t in tokens}
+            else:
+                note("no open markets matched — keeping the last subscription")
         except (BrokenPipeError, KeyboardInterrupt):
             return 0
         except Exception as e:  # noqa: BLE001
