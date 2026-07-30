@@ -16,8 +16,9 @@ One binary, `quantui` — the operator console (`src/console/`). The crate is al
 a library, so `#[cfg(test)]` usage is visible to `dead_code` and a blanket
 `allow` is never needed; see `src/lib.rs`.
 
-**Read §3 before anything else in here surprises you.** The console currently has
-no data layer at all, on purpose.
+**Read §3 before anything else in here surprises you.** The console's original
+data layer was deleted rather than migrated; its replacement — nodes, a bus and
+a view — is built, and §3 is the story of why the swap happened that way.
 
 ---
 
@@ -232,9 +233,9 @@ Conflating the two would have destroyed the form the moment the operator pressed
 a key to dismiss the help they opened to check one binding. The migration of
 payloads into that stack is deliberately one owner at a time (§5a).
 
-## 3. There is no data layer, and that is on purpose
+## 3. The data layer was replaced, not repaired
 
-**Everything that produced rows has been deleted rather than migrated.** Route
+**Everything that produced rows was deleted rather than migrated.** Route
 polling into a `Snapshot` (`fetch.rs`), the `DataSource` driver layer and its
 `http`/`surreal`/`sqlite` drivers (`source/`), the source list (`sources.rs`),
 the `Widget` trait with its registry and every built-in widget (`widget/`), and
@@ -243,11 +244,19 @@ SurrealDB left the dependency tree entirely, and with it the `[database]` switch
 in `settings.toml`; `rusqlite` and the `sqlite` cargo feature left with the
 driver that used them.
 
-The replacement is designed and not built. **`docs/planning/console-plugins.md`
-is the source of truth** for where this goes; the short version is that a data
-feed becomes a file and a process rather than a Rust type and a recompile, every
-node declares its own schema, and the config UI is generated from that
-declaration instead of hand-written per feature.
+**The replacement is now built**, along the lines
+`docs/planning/console-plugins.md` sets out: a data feed is a file and a process
+rather than a Rust type and a recompile, every node declares its own schema on
+the wire, and the config UI is generated from that declaration instead of
+hand-written per feature.
+
+What runs today: `node::manager` supervises registered nodes and publishes what
+they say onto `node::bus`; `widget::feed` projects a topic into a `Grid`'s
+inputs, with the columns taken from the node's manifest rather than from
+whichever points have arrived; and the config pane opens on one list of
+registered nodes, then builds its PARAMS tab from the chosen node's declared
+params, saving answers to a SQLite store that the manager reads when it starts
+the process. `services/` carries four producers, two of them live venues.
 
 Three things had to be true at once and were not, which is why deletion was
 cheaper than migration:
@@ -264,21 +273,26 @@ cheaper than migration:
 - **The config editor was written by hand, per feature**, so a new kind of
   configurable thing cost a new tab.
 
-What that means for anyone reading the code today: a leaf draws its frame, its
-label and the line `<kind> — no data layer`. That is deliberate. A blank pane is
-indistinguishable from a producer that is working and has nothing to say, and
-avoiding exactly that confusion is the design's own stated goal.
+What that means for anyone reading the code today: a `table` pane bound to a
+running node draws its rows. Every OTHER kind — `health`, `perf` — still draws
+its frame, its label and the line `<kind> — no data layer`, because those
+compute their own rows and have not been moved onto the bus yet. That line is
+deliberate wherever it appears: a blank pane is indistinguishable from a
+producer that is working and has nothing to say, and avoiding exactly that
+confusion is the design's own stated goal.
 
 The pieces kept through the deletion are the ones the new design consumes
 unchanged: `row.rs`'s vocabulary, `table::Table`'s uniqueness invariant,
 `grid.rs`'s whole interaction surface, `action::merge`, `middleware::Stack`, and
-`activity.rs`'s per-producer ring. `services/gen.py` and `services/news.py`
-already speak the producing half of the wire and are compiled into nothing —
-they are the reference shape, and `services/README.md` documents the contract
-they hold to.
+`activity.rs`'s per-producer ring — `grid.rs` in particular is now what every
+feed pane draws through, which is what its whole interaction surface was kept
+for. `services/` holds four producers, compiled into nothing: `gen.py` and
+`news.py` are the synthetic reference shape, and `polymarket.py` and `kalshi.py`
+are live venues. `services/README.md` documents the contract they hold to.
 
-The related plans, none of them built: `docs/planning/task-manager.md` (the
-process supervision and DAG that `console-plugins.md` assumes),
+The related plans: `docs/planning/task-manager.md` (its build steps 1-3 — the
+process half, the framing and fan-in — ARE built as `node::manager`; its DAG
+half, groups and `tasks` view are not),
 `docs/planning/banner.md` (an app-level interruption surface), and
 `docs/planning/architecture-elm.md` (the loop `tiling.rs` is being moved toward,
 with a status header saying which of its parts survived).
