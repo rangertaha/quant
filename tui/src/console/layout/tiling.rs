@@ -6434,7 +6434,7 @@ impl App {
                     .configs
                     .get(&pane)
                     .and_then(|c| c.editing.as_ref())
-                    .map(|(i, f)| (*i, f.shown())),
+                    .map(|(i, f)| (*i, f.shown(), f.caret().unwrap_or(usize::MAX))),
                 pick_node: super::super::widget::kind::takes_a_feed(&title) && node.is_none(),
                 nodes: self
                     .configs

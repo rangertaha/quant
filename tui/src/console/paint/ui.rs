@@ -299,6 +299,30 @@ pub fn caret(theme: &Theme) -> Span<'static> {
 /// label too long for its own box is cut like any other cell instead of
 /// pushing the field off the end.
 pub fn input(theme: &Theme, label: &str, buf: &str, width: usize) -> Line<'static> {
+    input_at(theme, label, buf, buf.chars().count(), width)
+}
+
+/// [`input`], with the caret WHERE IT IS rather than at the end.
+///
+/// `caret_at` is a position in CHARACTERS, the way [`TextInput`] counts. The
+/// caret is a block drawn BETWEEN characters, so the line is head, caret, tail
+/// and nothing is hidden under it.
+///
+/// Every surface that drew its own field put the caret at the end of the
+/// buffer, because that is the only place a `format!("{buf}▌")` can put it.
+/// `Home` and `←` then moved a caret the operator could not see, and the next
+/// character appeared somewhere other than where the block was.
+///
+/// The window keeps the CARET visible, not the end: the head is cut at the
+/// front (so the text nearest the caret survives) and the tail gets what is
+/// left.
+pub fn input_at(
+    theme: &Theme,
+    label: &str,
+    buf: &str,
+    caret_at: usize,
+    width: usize,
+) -> Line<'static> {
     if width == 0 {
         // No cells to draw into, so nothing is drawn — a caret pushed into a
         // zero-width rect is not a visible caret, it is a row one column wider
@@ -321,14 +345,21 @@ pub fn input(theme: &Theme, label: &str, buf: &str, width: usize) -> Line<'stati
     if room > 0 {
         // One column of it is the gap between the label and the text, so the
         // buffer itself gets the rest.
-        let shown = super::text::truncate_front(buf, room - 1);
-        room -= 1 + super::text::cols(&shown);
-        spans.push(Span::styled(
-            format!(" {shown}"),
-            Style::default().fg(theme.text).bg(theme.bg),
-        ));
+        let at = caret_at.min(buf.chars().count());
+        let split = buf.char_indices().nth(at).map_or(buf.len(), |(i, _)| i);
+        let head = super::text::truncate_front(&buf[..split], room - 1);
+        let tail = super::text::truncate(
+            &buf[split..],
+            (room - 1).saturating_sub(super::text::cols(&head)),
+        );
+        room -= 1 + super::text::cols(&head) + super::text::cols(&tail);
+        let ink = Style::default().fg(theme.text).bg(theme.bg);
+        spans.push(Span::styled(format!(" {head}"), ink));
+        spans.push(mark);
+        spans.push(Span::styled(tail, ink));
+    } else {
+        spans.push(mark);
     }
-    spans.push(mark);
     // Padded to the full width so the WELL is a rectangle rather than ending
     // wherever the text happens to. A field that is only as wide as its content
     // reads as a sentence, which is the thing being fixed.
@@ -723,6 +754,12 @@ impl TextInput {
 
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
+    }
+
+    /// Where the caret is, in CHARACTERS — for [`input_at`], so a field draws
+    /// its block where the next character will actually go.
+    pub fn caret(&self) -> usize {
+        self.caret
     }
 
     pub fn clear(&mut self) {

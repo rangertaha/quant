@@ -55,11 +55,13 @@ impl Form {
         }
     }
 
+    /// The answers, through the ONE collector — see [`form::values_of`]. This
+    /// used to send every field including the blank ones, so an optional param
+    /// left empty arrived as `""` where the node declared an integer.
+    ///
+    /// [`form::values_of`]: super::form::values_of
     fn collect(&self) -> serde_json::Map<String, Value> {
-        self.fields
-            .iter()
-            .map(|f| (f.spec.id.clone(), f.value()))
-            .collect()
+        super::form::values_of(&self.fields)
     }
 }
 
@@ -368,6 +370,39 @@ mod tests {
             other => panic!("expected a run, got {other:?}"),
         }
         assert!(m.form.is_none(), "submitting closes the form");
+    }
+
+    /// **A param left blank is OMITTED, not sent as an empty string.**
+    ///
+    /// The same rule the config tab's form follows, through the same collector.
+    /// This form had its own, which sent every field: an optional integer left
+    /// alone arrived as `{"ticks": ""}` — a string where the node declared a
+    /// number — and overwrote the default the operator was relying on.
+    #[test]
+    fn a_blank_param_is_left_out_of_the_submission() {
+        let mut m = menu(serde_json::json!([{
+            "id": "rate", "label": "Rate",
+            "params": [
+                {"id": "ticks", "type": "integer"},
+                {"id": "note", "type": "text"}
+            ]
+        }]));
+        m.handle(&key(KeyCode::Enter)); // opens the form
+        m.handle(&key(KeyCode::Tab)); // past `ticks`, leaving it empty
+        for c in "hi".chars() {
+            m.handle(&key(KeyCode::Char(c)));
+        }
+        match m.handle(&key(KeyCode::Enter)) {
+            Outcome::Run(s) => {
+                assert!(
+                    !s.params.contains_key("ticks"),
+                    "a blank param was sent: {:?}",
+                    s.params
+                );
+                assert_eq!(s.params["note"], serde_json::json!("hi"));
+            }
+            other => panic!("expected a run, got {other:?}"),
+        }
     }
 
     /// **Esc cancels the form and closes it — one level, back to the menu.**

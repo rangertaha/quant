@@ -526,12 +526,18 @@ pub struct View<'a> {
     pub values: &'a serde_json::Map<String, Value>,
     /// Which param row the cursor is on, for the PARAMS tab.
     pub param_row: usize,
-    /// The param being typed into, and what is in the buffer.
+    /// The param being typed into: which row, what is in the buffer, and where
+    /// the CARET is in it (in characters).
     ///
     /// Drawn in place of that row's stored value, with a caret — the console
     /// hides the terminal cursor and draws its own only where something is
     /// being typed, so a box holding text and no caret reads as "not editable".
-    pub param_edit: Option<(usize, String)>,
+    ///
+    /// The caret position travels with the buffer because the row is drawn by
+    /// [`ui::input_at`]: without it the block goes at the end of the line
+    /// whatever `Home` and `←` have done, and the operator types into one place
+    /// while watching another.
+    pub param_edit: Option<(usize, String, usize)>,
     /// Ask which node, before anything else.
     ///
     /// True only for a pane that CAN draw a feed and has not been pointed at
@@ -934,7 +940,7 @@ fn render_params(f: &mut Frame, theme: &Theme, v: &View, body: Rect) -> usize {
     for (i, p) in v.params.iter().enumerate() {
         let marked = v.side == Some(Side::Body) && i == v.param_row;
         let label = p.label.as_deref().unwrap_or(&p.id);
-        let editing = v.param_edit.as_ref().filter(|(j, _)| *j == i);
+        let editing = v.param_edit.as_ref().filter(|(j, _, _)| *j == i);
         let stored = v.values.get(&p.id);
         let shown = stored
             .or(p.default.as_ref())
@@ -957,22 +963,33 @@ fn render_params(f: &mut Frame, theme: &Theme, v: &View, body: Rect) -> usize {
         // value: the console hides the terminal cursor and draws its own only
         // where something is being typed, so a row holding text and no caret
         // reads as "not editable".
-        let (shown, origin) = match editing {
-            Some((_, buf)) => (format!("{buf}\u{258c}"), "editing"),
-            None => (shown, origin),
-        };
-        lines.push(Line::from(vec![
+        let mut spans = vec![
             Span::styled(if marked { " \u{25b8} " } else { "   " }, theme.focus()),
             Span::styled(
                 super::super::paint::text::pad(label, 16, false),
                 if marked { theme.focus() } else { theme.title() },
             ),
-            Span::styled(
-                super::super::paint::text::pad(&shown, 24, false),
-                Style::default().fg(theme.text),
-            ),
-            Span::styled(format!("  {origin}"), theme.muted()),
-        ]));
+        ];
+        let origin = match editing {
+            // THE CONSOLE'S ONE FIELD ELEMENT, not a `pad` of the buffer. `pad`
+            // truncates the TAIL, so past the column budget the operator was
+            // typing blind with the caret cut off too — `ui::input_at` scrolls
+            // at the FRONT and keeps the caret in view, which is the whole
+            // reason it exists.
+            Some((_, buf, caret)) => {
+                spans.extend(ui::input_at(theme, "", buf, *caret, VALUE_COLS).spans);
+                "editing"
+            }
+            None => {
+                spans.push(Span::styled(
+                    super::super::paint::text::pad(&shown, VALUE_COLS, false),
+                    Style::default().fg(theme.text),
+                ));
+                origin
+            }
+        };
+        spans.push(Span::styled(format!("  {origin}"), theme.muted()));
+        lines.push(Line::from(spans));
     }
     render_scrolled(f, theme, body, lines, v.scroll, Some(v.param_row))
 }
@@ -2035,6 +2052,10 @@ fn section_values(config: &Value, section: super::grid::EditSection) -> Vec<Valu
     super::grid::Grid::from_config(&map).rule_values(section)
 }
 
+/// How wide a PARAMS value is drawn, set or being typed — one constant, so the
+/// static row and the editable one line up.
+const VALUE_COLS: usize = 24;
+
 /// Column widths shared by the rule lists, so FILTERS and ALERTS line up.
 const FILTER_COLS: [u16; 3] = [14, 4, 16];
 const ALERT_COLS: [u16; 4] = [14, 4, 12, 6];
@@ -2325,6 +2346,87 @@ mod tests {
             );
         }
         assert_eq!(Tab::from_key('z'), None);
+    }
+
+    /// **A long value being typed scrolls at the FRONT, and the caret is where
+    /// the caret is.**
+    ///
+    /// The row drew `pad(buf + "▌", 24)`, and `pad` truncates the TAIL: past 24
+    /// columns the display froze at the start of the URL and every further
+    /// keystroke — and the caret with it — was invisible while the buffer kept
+    /// growing. Enter then saved whatever was in it. And the block was appended
+    /// at the end of the line whatever `Home` had done to the real caret, so
+    /// characters went in at one place while the operator watched another.
+    #[test]
+    fn a_param_being_typed_scrolls_at_the_front_and_shows_its_caret() {
+        let long = "https://clob.polymarket.com/markets/0xdeadbeef";
+        let draw = |caret: usize| -> String {
+            let backend = ratatui::backend::TestBackend::new(70, 12);
+            let mut term = ratatui::Terminal::new(backend).unwrap();
+            let theme = Theme::dark();
+            let picker = Picker::default();
+            let config = serde_json::json!({});
+            let params: Vec<crate::node::schema::ParamSpec> =
+                serde_json::from_value(serde_json::json!([{ "id": "url", "type": "text" }]))
+                    .expect("well-formed params");
+            term.draw(|f| {
+                let empty_menu = crate::console::paint::ui::Menu::default();
+                let empty_values = serde_json::Map::new();
+                let v = View {
+                    node: Some("gen"),
+                    params: &params,
+                    values: &empty_values,
+                    param_row: 0,
+                    param_edit: Some((0, long.to_string(), caret)),
+                    pick_node: false,
+                    nodes: &empty_menu,
+                    title: "table",
+                    config: &config,
+                    picker: &picker,
+                    actions: &[],
+                    query: None,
+                    scroll: 0,
+                    selection: None,
+                    side: Some(Side::Body),
+                    activity: &[],
+                    response_scroll: 0,
+                    follow_response: true,
+                    follow_selection: true,
+                    prompt: None,
+                };
+                render(f, &theme, Tab::Params, &v, f.area());
+            })
+            .unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        // Caret at the END: the tail of the URL is what is on screen, and the
+        // cut is marked at the front.
+        let at_end = draw(long.chars().count());
+        assert!(
+            at_end.contains("0xdeadbeef"),
+            "the end of the buffer is hidden:\n{at_end}"
+        );
+        assert!(
+            at_end.contains('\u{2026}'),
+            "and the scroll is marked:\n{at_end}"
+        );
+
+        // Caret at the START (`Home`): the front of the URL is on screen
+        // instead — the window follows the CARET, not the end.
+        let at_start = draw(0);
+        assert!(
+            at_start.contains("https://clob"),
+            "the caret is off screen:\n{at_start}"
+        );
     }
 
     fn draw_selected(

@@ -117,6 +117,17 @@ impl Field {
         }
     }
 
+    /// Where the caret sits in a TEXT field, in characters — `None` for the
+    /// ones with nothing to type into. Drawn through
+    /// [`ui::input_at`](super::super::paint::ui::input_at), so the block is
+    /// where the next character goes.
+    pub fn caret(&self) -> Option<usize> {
+        match &self.input {
+            Input::Text(t) => Some(t.caret()),
+            Input::Choice(_) | Input::Toggle(_) => None,
+        }
+    }
+
     /// The answer, coerced to the DECLARED type.
     ///
     /// A number goes as a number and a bool as a bool, because the node declared
@@ -181,19 +192,33 @@ impl Form {
         Form { fields }
     }
 
-    /// The answers, as the object a node's `config.set` carries.
-    ///
-    /// A field left EMPTY is omitted rather than sent as `""`. An unanswered
-    /// param means "use the declared default", and sending an empty string
-    /// instead would overwrite that default with nothing — which is how a form
-    /// that merely opened and closed could change what a node does.
+    /// The answers, as the object a node's `config.set` carries — see
+    /// [`values_of`], which is the one place the rule lives.
     pub fn values(&self) -> serde_json::Map<String, Value> {
-        self.fields
-            .iter()
-            .filter(|f| !f.is_blank())
-            .map(|f| (f.spec.id.clone(), f.value()))
-            .collect()
+        values_of(&self.fields)
     }
+}
+
+/// **The answers on a set of fields, as the object a node is sent.**
+///
+/// A field left EMPTY is omitted rather than sent as `""`. An unanswered param
+/// means "use the declared default", and sending an empty string instead would
+/// overwrite that default with nothing — which is how a form that merely opened
+/// and closed could change what a node does. Worse for a typed param: `""` does
+/// not parse as an integer, so [`Field::value`] falls back to a STRING and the
+/// node is handed `{"ticks": ""}` where it declared a number.
+///
+/// A free function, and both forms in the console call it. The row-action
+/// menu's form had its own collector that sent every field including the blank
+/// ones, so the same empty box meant "use the default" in the config tab and
+/// "set me to nothing" on a row action. One rule, one implementation: a form
+/// added later collects through here.
+pub fn values_of(fields: &[Field]) -> serde_json::Map<String, Value> {
+    fields
+        .iter()
+        .filter(|f| !f.is_blank())
+        .map(|f| (f.spec.id.clone(), f.value()))
+        .collect()
 }
 
 #[cfg(test)]
