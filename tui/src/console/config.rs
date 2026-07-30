@@ -232,7 +232,7 @@ mod tests {
         // The theme's fields are all optional, so the seeded file must leave the
         // built-in palette exactly as it was.
         let seeded = super::super::paint::theme::load(dir.path());
-        let built_in = super::super::paint::theme::Theme::dark();
+        let built_in = super::super::paint::theme::default_theme();
         assert_eq!(seeded.accent, built_in.accent);
         assert_eq!(seeded.bg, built_in.bg);
         assert_eq!(seeded.border_type, built_in.border_type);

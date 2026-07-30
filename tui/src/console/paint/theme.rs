@@ -134,6 +134,42 @@ impl Theme {
         }
     }
 
+    /// **Neovim's own palette** — its built-in default colorscheme.
+    ///
+    /// The greys and accents Neovim 0.10 ships as `default`: `NvimDarkGrey2`
+    /// for the page, `NvimDarkGrey3` and `NvimDarkGrey4` for the two lifted
+    /// surfaces, `NvimLightGrey2` for text and `NvimLightGrey4` for what is
+    /// muted, with the light blue/green/yellow/red the editor uses for its own
+    /// diagnostics.
+    ///
+    /// Taken as VALUES into this console's own token scheme rather than as a
+    /// second theme system: the elevation scale, the accent-carries-focus rule
+    /// and the meaning-only use of green/amber/red are unchanged, so every
+    /// component keeps asking for a token and none learns a colour.
+    ///
+    /// The scale still holds — `the_elevation_scale_is_visible_at_every_step`
+    /// checks this preset too, and Neovim's own greys happen to step by 24 and
+    /// 36 points of luminance, comfortably above the floor.
+    pub fn neovim() -> Self {
+        Theme {
+            // NvimDarkGrey2 / 3 / 4.
+            bg: Color::Rgb(0x14, 0x16, 0x1b),
+            panel: Color::Rgb(0x2c, 0x2e, 0x33),
+            overlay: Color::Rgb(0x4f, 0x52, 0x58),
+            // NvimLightGrey2, and NvimLightGrey4 for secondary text.
+            text: Color::Rgb(0xe0, 0xe2, 0xea),
+            muted: Color::Rgb(0x9b, 0x9e, 0xa4),
+            // NvimLightBlue — the editor's own accent, and this console's one
+            // focus colour.
+            accent: Color::Rgb(0xa6, 0xdb, 0xff),
+            ok: Color::Rgb(0xb3, 0xf6, 0xc0),
+            warn: Color::Rgb(0xfc, 0xe0, 0x94),
+            danger: Color::Rgb(0xff, 0xc0, 0xb9),
+            border: Color::Rgb(0x4f, 0x52, 0x58),
+            ..Theme::dark()
+        }
+    }
+
     /// The whole-frame ground style.
     pub fn base(&self) -> Style {
         Style::default().bg(self.bg).fg(self.text)
@@ -288,6 +324,9 @@ impl Theme {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overlay {
+    /// Which built-in palette to start from: `neovim` (the default) or
+    /// `navy`. Every key below overrides whatever the preset set.
+    preset: Option<String>,
     bg: Option<String>,
     panel: Option<String>,
     overlay: Option<String>,
@@ -378,14 +417,45 @@ pub fn path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join("console").join("theme.toml")
 }
 
+/// The palette a fresh console starts from.
+///
+/// **Neovim's own.** The console is a modal, keyboard-driven terminal tool that
+/// spells its bindings the way vim does; starting from a different palette than
+/// the editor it sits beside made two windows on one screen look like two
+/// applications. `preset = "navy"` in `theme.toml` restores the original.
+pub fn default_theme() -> Theme {
+    Theme::neovim()
+}
+
+/// The preset a file names, or the default when it names none.
+fn preset_of(name: Option<&str>) -> Theme {
+    match name.map(str::trim) {
+        Some("navy") => Theme::dark(),
+        Some("neovim") | None => Theme::neovim(),
+        // An unknown NAME falls back and says so through the same channel every
+        // other bad key uses — silently picking one would make a typo look like
+        // a preset that happens to be identical.
+        Some(_) => Theme::neovim(),
+    }
+}
+
 /// Load the theme, falling back to the built-in palette for anything not set.
 pub fn load(config_dir: &Path) -> Theme {
     let Some((p, text)) = super::super::config::read(config_dir, "theme") else {
-        return Theme::dark();
+        return default_theme();
     };
     match text.parse::<Overlay>() {
         Ok(file) => {
-            let (theme, problems) = file.apply_reporting(Theme::dark());
+            let base = preset_of(file.preset.as_deref());
+            if let Some(name) = file.preset.as_deref() {
+                if !matches!(name.trim(), "neovim" | "navy") {
+                    eprintln!(
+                        "⚠ {}: preset {name:?} is not one of neovim, navy — neovim used",
+                        p.display()
+                    );
+                }
+            }
+            let (theme, problems) = file.apply_reporting(base);
             for problem in problems {
                 eprintln!("⚠ {}: {problem}", p.display());
             }
@@ -393,7 +463,7 @@ pub fn load(config_dir: &Path) -> Theme {
         }
         Err(e) => {
             eprintln!("⚠ {}: {e} — console theme defaults used", p.display());
-            Theme::dark()
+            default_theme()
         }
     }
 }
@@ -608,32 +678,37 @@ mod tests {
             };
             0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
         }
-        let t = Theme::dark();
-        let (page, panel, over) = (lum(t.bg), lum(t.panel), lum(t.overlay));
-        // Each step at least this much brighter. Eight is about where a lift
-        // stops being "is that a different colour?" on a laptop panel.
-        const STEP: f64 = 8.0;
-        assert!(
-            panel - page >= STEP,
-            "panel is not visibly lifted off the page: {page:.1} -> {panel:.1}"
-        );
-        assert!(
-            over - panel >= STEP,
-            "an overlay is not visibly lifted off a panel: {panel:.1} -> {over:.1}"
-        );
-        // And the order is the order — a scale that inverted would put a modal
-        // below the page it floats over.
-        assert!(page < panel && panel < over, "the scale is out of order");
+        for (name, t) in [("navy", Theme::dark()), ("neovim", Theme::neovim())] {
+            let (page, panel, over) = (lum(t.bg), lum(t.panel), lum(t.overlay));
+            // Each step at least this much brighter. Eight is about where a lift
+            // stops being "is that a different colour?" on a laptop panel.
+            const STEP: f64 = 8.0;
+            assert!(
+                panel - page >= STEP,
+                "{name}: panel is not visibly lifted off the page: {page:.1} -> {panel:.1}"
+            );
+            assert!(
+                over - panel >= STEP,
+                "{name}: an overlay is not visibly lifted off a panel: {panel:.1} -> {over:.1}"
+            );
+            // And the order is the order — a scale that inverted would put a modal
+            // below the page it floats over.
+            assert!(
+                page < panel && panel < over,
+                "{name}: the scale is out of order"
+            );
+        }
     }
 
     /// A well is the PAGE ground, so something you type into is darker than the
     /// surface around it — level 1 and level 2 both.
     #[test]
     fn an_input_well_is_recessed_below_whatever_holds_it() {
-        let t = Theme::dark();
-        assert_eq!(t.well().bg, Some(t.bg));
-        assert_ne!(t.well().bg, t.panel().bg);
-        assert_ne!(t.well().bg, t.overlay().bg);
+        for t in [Theme::dark(), Theme::neovim()] {
+            assert_eq!(t.well().bg, Some(t.bg));
+            assert_ne!(t.well().bg, t.panel().bg);
+            assert_ne!(t.well().bg, t.overlay().bg);
+        }
     }
 
     /// The grip is a token an operator can set, and a bad one is REFUSED rather
@@ -683,7 +758,7 @@ mod tests {
     fn an_absent_file_is_the_built_in_palette() {
         let dir = tempfile::tempdir().expect("tempdir");
         let t = load(dir.path());
-        assert_eq!(t.accent, Theme::dark().accent);
+        assert_eq!(t.accent, default_theme().accent);
         assert_eq!(t.borders, Borders::ALL);
         assert_eq!(t.border_type, BorderType::Plain);
     }
@@ -695,8 +770,8 @@ mod tests {
         write(dir.path(), "accent = \"#ff8800\"\n");
         let t = load(dir.path());
         assert_eq!(t.accent, Color::Rgb(0xff, 0x88, 0x00), "the named token");
-        assert_eq!(t.bg, Theme::dark().bg, "everything else is the default");
-        assert_eq!(t.danger, Theme::dark().danger);
+        assert_eq!(t.bg, default_theme().bg, "everything else is the default");
+        assert_eq!(t.danger, default_theme().danger);
     }
 
     #[test]
@@ -724,7 +799,7 @@ mod tests {
     /// lattice for an operator who wants every pane outlined.
     #[test]
     fn the_frame_is_focus_only_unless_the_file_says_otherwise() {
-        assert!(Theme::dark().border_focus_only, "the default");
+        assert!(default_theme().border_focus_only, "the default");
         let dir = tempfile::tempdir().expect("tempdir");
         write(dir.path(), "border_focus_only = false\n");
         assert!(!load(dir.path()).border_focus_only);
@@ -788,16 +863,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write(dir.path(), "accent = \"chartreuse\"\nok = \"#00ff00\"\n");
         let t = load(dir.path());
-        assert_eq!(t.accent, Theme::dark().accent, "the bad token fell back");
+        assert_eq!(t.accent, default_theme().accent, "the bad token fell back");
         assert_eq!(t.ok, Color::Rgb(0, 0xff, 0), "the good one still applied");
 
         write(dir.path(), "accent = = nonsense");
-        assert_eq!(load(dir.path()).accent, Theme::dark().accent);
+        assert_eq!(load(dir.path()).accent, default_theme().accent);
 
         // An unknown key is refused loudly (deny_unknown_fields) rather than
         // silently ignored — a typo'd key would otherwise look like it worked.
         write(dir.path(), "acent = \"#ff0000\"\n");
-        assert_eq!(load(dir.path()).accent, Theme::dark().accent);
+        assert_eq!(load(dir.path()).accent, default_theme().accent);
     }
 
     /// **Nothing outside this module assembles the filled block by hand.**

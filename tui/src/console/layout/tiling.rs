@@ -995,7 +995,7 @@ impl App {
             tree,
             keymap,
             pending: Pending::default(),
-            theme: Theme::dark(),
+            theme: super::super::paint::theme::default_theme(),
             // The opening hint names the two ways IN — find a pane, add a pane
             // — before the ways to look things up. Reaching a pane leads,
             // because it is the most-used motion in a tiling console and a key
