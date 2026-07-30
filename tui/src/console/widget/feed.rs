@@ -272,6 +272,25 @@ pub fn view_of(config: &serde_json::Value, topic: &Topic) -> Result<View, String
     Ok(v)
 }
 
+/// Which NODE a pane's config names, if any.
+///
+/// From `node` directly, or from the node half of an explicit `topic` — the two
+/// ways a pane can be pointed at a feed, answered in one place so a pane bound
+/// by topic is not treated as unconfigured.
+pub fn node_of(config: &serde_json::Value) -> Option<String> {
+    let get = |k: &str| {
+        config
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(n) = get("node") {
+        return Some(n.to_string());
+    }
+    get("topic").and_then(|t| t.split_once('.').map(|(n, _)| n.to_string()))
+}
+
 /// Is this column a tag (part of the row's identity) or a field?
 fn is_tag(topic: &Topic, id: &str) -> bool {
     topic.schema.tags.iter().any(|t| t.id == id)

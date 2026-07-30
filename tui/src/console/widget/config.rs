@@ -499,6 +499,22 @@ pub const FLOAT_H: u16 = 18;
 pub struct View<'a> {
     /// What the widget is — its type, in the frame's title.
     pub title: &'a str,
+    /// Which node this pane is configuring, once one has been chosen.
+    pub node: Option<&'a str>,
+    /// Ask which node, before anything else.
+    ///
+    /// True only for a pane that CAN draw a feed and has not been pointed at
+    /// one. Everything such an editor shows is derived from the node's
+    /// manifest, so before there is a node there is nothing to derive and
+    /// exactly one question to ask — five rails of nothing would invite an
+    /// operator to go looking for the setting that binds it, which is the one
+    /// setting not on any of them.
+    ///
+    /// A `health` pane is not asked: it has no node and never will, and its
+    /// filters, alerts and actions apply perfectly well without one.
+    pub pick_node: bool,
+    /// The nodes on offer, `(name, what it is)`, for the empty state's list.
+    pub nodes: &'a super::super::paint::ui::Menu,
     /// The config as the widget would persist it.
     pub config: &'a Value,
     /// The data-source dropdown's state.
@@ -597,6 +613,21 @@ pub fn render(
         ..
     } = v;
     let inner = ui::modal_frame(f, theme, rect, &format!("{title} · config"));
+    // **NOTHING CHOSEN YET: ONE DROPDOWN, CENTRED.**
+    //
+    // A config pane with no node is not a config pane with empty tabs — there
+    // is exactly one question to answer and every tab below it is a form over
+    // an answer nobody has given. Five rails of nothing invite an operator to
+    // go looking for the setting that binds it, which is the one setting that
+    // is not on any of them.
+    //
+    // Everything after this point is DERIVED from the node: which tabs there
+    // are, what the settings form asks for, which visualizations are offered.
+    // So this is not an empty state bolted on — it is the first step of the
+    // same sequence.
+    if v.pick_node {
+        return Some(render_pick_node(f, theme, inner, v));
+    }
     // Rail, header, body and footer each need a row or a column; below this
     // there is nowhere to put them and a partial draw would be misleading.
     // Header, rule, one body row, and the status line.
@@ -839,6 +870,46 @@ fn render_picker_list(
         picker.sel,
         picker.top,
     )
+}
+
+/// The empty state: pick a node, and everything else follows from it.
+///
+/// One list, centred, and no chrome around it — no rail, no tabs, no footer of
+/// keys for surfaces that do not exist yet. The only thing an operator can
+/// usefully do here is choose, so the pane shows only that.
+fn render_pick_node(f: &mut Frame, theme: &Theme, inner: Rect, v: &View) -> Hits {
+    let title = " which node? ";
+    if inner.height >= 3 {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(title, theme.muted()))),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    }
+    if v.nodes.is_empty() {
+        // Nothing registered is a different answer from nothing chosen, and it
+        // names the command that fixes it — an empty list with no explanation
+        // reads as a broken picker.
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no nodes registered — `quantui service add <script>`",
+                theme.muted(),
+            ))),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+        return Hits::default();
+    }
+    let w = v.nodes.width().min(inner.width);
+    let h = v.nodes.height().min(inner.height.saturating_sub(1));
+    let area = ui::centered(
+        Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
+        w,
+        h,
+    );
+    let options = v.nodes.draw(f, theme, area);
+    Hits {
+        options,
+        ..Default::default()
+    }
 }
 
 /// The tab rail down the left edge. Each label is its own clickable row, which
@@ -2136,7 +2207,11 @@ mod tests {
         let theme = Theme::dark();
         let picker = Picker::default();
         term.draw(|f| {
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "bots",
                 config,
                 picker: &picker,
@@ -2189,7 +2264,11 @@ mod tests {
         let theme = Theme::dark();
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "position",
                 config,
                 picker,
@@ -2226,7 +2305,11 @@ mod tests {
         let theme = Theme::dark();
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "position",
                 config,
                 picker: &Picker::default(),
@@ -2265,7 +2348,11 @@ mod tests {
         let mut hits = Hits::default();
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "position",
                 config,
                 picker: &Picker::default(),
@@ -2585,7 +2672,11 @@ mod tests {
         let mut hits = Hits::default();
         term.draw(|f| {
             let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "position",
                 config: &cfg,
                 picker: &Picker::default(),
@@ -2924,7 +3015,11 @@ mod tests {
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
         term.draw(|f| {
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "position",
                 config,
                 picker,
@@ -3159,7 +3254,11 @@ mod tests {
         let picker = Picker::default();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "bots",
                 config,
                 picker: &picker,
@@ -3368,7 +3467,11 @@ mod tests {
         let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(74, 18)).unwrap();
         term.draw(|f| {
+            let empty_menu = crate::console::paint::ui::Menu::default();
             let v = View {
+                node: Some("gen"),
+                pick_node: false,
+                nodes: &empty_menu,
                 title: "bots",
                 config: &config,
                 picker: &picker,

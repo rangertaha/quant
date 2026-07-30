@@ -2692,6 +2692,37 @@ impl App {
         }
     }
 
+    /// Every registered node, as the config pane's opening list.
+    ///
+    /// Read from the registry rather than from the bus, deliberately: an
+    /// operator configuring a node that is registered but not running is doing
+    /// something ordinary, and a picker that only offered live feeds would hide
+    /// exactly the node they most need to fix.
+    fn node_menu(&self) -> super::super::paint::ui::Menu {
+        let mut names = Vec::new();
+        let mut details = Vec::new();
+        for (name, entry) in super::super::super::node::registry::all() {
+            match entry {
+                Ok(e) => {
+                    details.push(format!(
+                        "{} · {}",
+                        e.kind,
+                        if e.enabled { "enabled" } else { "disabled" }
+                    ));
+                    names.push(name);
+                }
+                // A node whose FILE will not parse is still offered, marked —
+                // it is the one an operator most needs to reach, and leaving it
+                // out makes a broken registration look like a missing one.
+                Err(_) => {
+                    details.push("unreadable".to_string());
+                    names.push(name);
+                }
+            }
+        }
+        super::super::paint::ui::Menu::new(names, details)
+    }
+
     /// The topic picker, but only if it belongs to the FOCUSED pane.
     fn topic_pick_here(&self) -> Option<&super::super::paint::ui::Menu> {
         let id = self.focused_pane().map(Tile::id)?;
@@ -5929,6 +5960,9 @@ impl App {
         // of the whole render here skipped every overlay below — the help page,
         // the palette and the command line — for as long as the pane was away.
         let focused_pane = self.focused_pane().map(Tile::id);
+        // THE NODES ON OFFER, built once for every config pane on screen: the
+        // registry's list, with what each one is beside it.
+        let node_menu = self.node_menu();
         let sites: Vec<(u64, ratatui::layout::Rect)> = self
             .leaf_hits
             .iter()
@@ -5961,8 +5995,15 @@ impl App {
             let Some(c) = self.configs.get(&pane) else {
                 continue;
             };
+            // WHICH NODE this pane configures — the target's own `node`/`topic`
+            // answer. `None` is the empty state: one dropdown, and every tab
+            // below it derived from what gets chosen.
+            let node = super::super::widget::feed::node_of(&config);
             let view = super::super::widget::config::View {
                 title: &title,
+                node: node.as_deref(),
+                pick_node: super::super::widget::kind::takes_a_feed(&title) && node.is_none(),
+                nodes: &node_menu,
                 config: &config,
                 picker: &c.picker,
                 // WHICH SIDE HAS THE KEYBOARD, and `None` for every editor that
@@ -7046,6 +7087,17 @@ mod tests {
     /// one level down — the same shape the running console has.
     fn workspace(inner: Tile) -> Tile {
         Tile::split(SplitLayout::Tabbed, vec![inner])
+    }
+
+    /// Give the focused config editor a node, so it draws the full editor.
+    ///
+    /// A config pane with no node chosen shows ONE dropdown and nothing else —
+    /// that is the empty state, and it is deliberate. Every test below is about
+    /// the editor PAST that point, so each says so rather than the empty state
+    /// being special-cased away.
+    fn choose_node(app: &mut App) {
+        let target = app.config_target().expect("an editor is open");
+        app.set_leaf_config(target, &serde_json::json!({ "node": "gen" }));
     }
 
     fn sample_app() -> App {
@@ -10579,6 +10631,7 @@ mod tests {
         // grows and focus lands on what was just placed.
         app.handle_key(alt(KeyCode::Char('c')));
         assert_eq!(app.tree.pane_count(), before + 1, "a pane was placed");
+        choose_node(&mut app);
         let editor = app.focused_pane().map(Tile::id).expect("a pane");
         assert_ne!(editor, subject, "focus moved to the editor's own pane");
         assert_eq!(
@@ -10625,6 +10678,8 @@ mod tests {
         // Place it the way any other widget is placed.
         app.tree
             .add_widget(app.selected, super::super::tile::WidgetSpec::new("config"));
+        let _ = frame(&mut app, 120, 30);
+        choose_node(&mut app);
         let f = frame(&mut app, 120, 30);
         assert!(
             f.contains("SOURCE"),
@@ -10983,6 +11038,7 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         app.do_action("config", None);
+        choose_node(&mut app);
         let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
         // NOT the same pane. `config` opens an editor on the pane that had the
         // focus, so the editor's own state lives under `pane` while every edit
@@ -11165,6 +11221,7 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         app.do_action("config", None);
+        choose_node(&mut app);
         let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
         app.configs
             .get_mut(&pane)
@@ -11180,6 +11237,66 @@ mod tests {
             Some(40),
             "a frame that could not draw threw the operator's position away"
         );
+    }
+
+    /// **A config pane with no node asks that first, and nothing else.**
+    ///
+    /// Everything the editor shows is derived from the node's manifest — which
+    /// tabs there are, what the settings form asks for, which visualizations
+    /// are offered. Before there is a node there is nothing to derive, so five
+    /// rails of empty forms would invite an operator to go hunting for the
+    /// setting that binds it: the one setting that is not on any of them.
+    ///
+    /// A pane that CANNOT take a feed is not asked. `health` has no node and
+    /// never will, and its filters, alerts and actions apply perfectly well
+    /// without one.
+    #[test]
+    fn a_config_pane_asks_which_node_before_it_shows_anything_else() {
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("table"), Tile::leaf("health")],
+            )
+            .named("w")],
+        ));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 140, 24);
+        let panes: Vec<u64> = app.leaf_hits.iter().map(|h| h.id).collect();
+        let (table, health) = (panes[0], panes[1]);
+
+        // On the TABLE: one question, and no rail behind it.
+        app.focused_layer_mut().focus_leaf(table);
+        app.do_action("config", None);
+        let f = frame(&mut app, 140, 24);
+        assert!(f.contains("which node?"), "the editor does not ask:\n{f}");
+        assert!(
+            !f.contains("FILTERS") && !f.contains("KEYMAP"),
+            "it drew tabs over an unanswered question:\n{f}"
+        );
+
+        // Answer it, and the editor it was hiding appears.
+        let target = app.config_target().expect("an editor is open");
+        app.set_leaf_config(target, &serde_json::json!({ "node": "gen" }));
+        let f = frame(&mut app, 140, 24);
+        assert!(!f.contains("which node?"), "still asking:\n{f}");
+        assert!(f.contains("SOURCE"), "the rail did not come back:\n{f}");
+
+        // On HEALTH: never asked, because it has no node to pick.
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 140, 24);
+        app.focused_layer_mut().focus_leaf(health);
+        app.do_action("config", None);
+        let f = frame(&mut app, 140, 24);
+        assert!(
+            !f.contains("which node?"),
+            "a pane that cannot take a feed was asked for one:\n{f}"
+        );
+        assert!(f.contains("SOURCE"), "and lost its editor:\n{f}");
     }
 
     /// **TWO config panes, each with its own state, each taking keys when it has
@@ -11211,6 +11328,10 @@ mod tests {
         app.tree.leaf_ids(&mut subjects);
         assert_eq!(subjects.len(), 2, "two panes to configure");
         let (p1, p2) = (subjects[0], subjects[1]);
+        // The second subject is a `table`, which CAN take a feed — so its
+        // editor would open on the "which node?" screen. This test is about the
+        // editor past that point, so it answers the question.
+        app.set_leaf_config(p2, &serde_json::json!({ "node": "gen" }));
 
         // Editor A, opened on the first subject.
         assert!(app.focused_layer_mut().focus_leaf(p1));
