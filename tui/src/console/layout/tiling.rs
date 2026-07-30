@@ -560,6 +560,49 @@ const SPACE: Chord = Chord {
     alt: false,
 };
 
+/// The `:` command-line leader — FIXED, and therefore not in the keymap.
+///
+/// Named for the same reason as [`SPACE`], and with one more: a hint that
+/// mentions the command line has to spell the leader, and a hint spelling it
+/// independently of the code that answers it is the drift this whole file keeps
+/// paying for. `hint_keys` renders from this const; `handle_key_inner` compares
+/// against it.
+const CMDLINE: Chord = Chord {
+    code: crossterm::event::KeyCode::Char(':'),
+    ctrl: false,
+    alt: false,
+};
+
+/// **The opening hint, rendered from the keymap rather than written out.**
+///
+/// It named `Ctrl-w n add` for as long as the window leader has been single Alt
+/// chords — the first line of every session advertising a chord that does
+/// nothing — and `: search`, which is the command line and has never been a
+/// search. Nothing failed, because a string literal has no relationship to the
+/// bindings it claims to describe.
+///
+/// So it claims nothing. It names the ACTIONS worth knowing on the first frame
+/// and asks the keymap what fires them, which makes it right for an operator who
+/// set `mod_key = "ctrl"` or rebound anything, and makes it impossible for it to
+/// outlive a binding: an action nobody has a key for is DROPPED from the line
+/// rather than advertised.
+///
+/// The order is by what a new operator needs: how to reach a pane, how to make
+/// one, how to ask for anything at all, and where the rest is written down.
+fn opening_hint(keymap: &Keymap) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (action, label) in [("find", "find"), ("add", "add")] {
+        if let Some(k) = keymap.key_for("normal", action) {
+            parts.push(format!("{k} {label}"));
+        }
+    }
+    parts.push(format!("{} commands", CMDLINE.display()));
+    if let Some(k) = keymap.key_for("normal", "help") {
+        parts.push(format!("{k} help"));
+    }
+    parts.join(" · ")
+}
+
 /// Who owns the keyboard right now.
 ///
 /// **This is the console's input-ownership rule, as a value.** It used to be an
@@ -906,19 +949,21 @@ impl App {
         // something else happened to call it meant the console started with a
         // shape it would never return to.
         tree.normalize();
+        // Built from the map the console will actually resolve against, so the
+        // first line an operator reads names keys they can press. See
+        // [`opening_hint`] for what the literal it replaced was still claiming.
+        let keymap = Keymap::default();
+        let line = opening_hint(&keymap);
         App {
             tree,
-            keymap: Keymap::default(),
+            keymap,
             pending: Pending::default(),
             theme: Theme::dark(),
             // The opening hint names the two ways IN — find a pane, add a pane
-            // — before the ways to look things up. `Ctrl-R` leads because
-            // reaching a pane is the most-used motion in a tiling console, and
-            // a key with no hint is a key nobody finds.
-            line: (
-                "Ctrl-r find · Ctrl-w n add · : search · F1 help".into(),
-                Severity::Info,
-            ),
+            // — before the ways to look things up. Reaching a pane leads,
+            // because it is the most-used motion in a tiling console and a key
+            // with no hint is a key nobody finds.
+            line: (line, Severity::Info),
             line_fresh: false,
             buried: Vec::new(),
             help: false,
@@ -1894,15 +1939,7 @@ impl App {
         let chord = Chord::from_event(&k);
         // The `:` command-line leader (fixed, i3/vim-style) when idle in a
         // normal mode and no key sequence is mid-build.
-        if self.mode == "normal"
-            && !self.pending.is_active()
-            && chord
-                == (Chord {
-                    code: crossterm::event::KeyCode::Char(':'),
-                    ctrl: false,
-                    alt: false,
-                })
-        {
+        if self.mode == "normal" && !self.pending.is_active() && chord == CMDLINE {
             self.cmdline = Some(String::new());
             self.refresh_completion();
             return;
@@ -2426,10 +2463,20 @@ impl App {
             .map(|(_, m)| m)
     }
 
-    /// Offer the running feeds to an unbound table pane.
+    /// Offer the running feeds to a table pane that is not drawing one.
     ///
-    /// Only when there is a real choice to make: one feed binds itself and a
-    /// bound pane has already chosen. Returns whether it opened.
+    /// **Whenever there is something to offer**, which is the fix for a
+    /// dead-end: it used to open only from [`feed::Bound::Ambiguous`], so a pane
+    /// whose stored `topic` named a node that is no longer running — a renamed
+    /// script, a service disabled, a typo — drew "no such topic" and answered
+    /// nothing. The one state where the operator most needs to re-point a pane
+    /// was the one state that offered no way to, and the config editor was the
+    /// only way back.
+    ///
+    /// Still refused when there is genuinely no choice: a pane already drawing a
+    /// feed has chosen (and `Enter` there is the row menu), and an empty bus has
+    /// nothing to list. Returns whether it opened, so `table_key` can let the
+    /// key fall through when it did not.
     fn open_topic_pick(&mut self, pane: u64) -> bool {
         use super::super::widget::feed;
         let (_, config) = self.pane_config(pane);
@@ -2439,9 +2486,15 @@ impl App {
             };
             match feed::bind(&bus, &config) {
                 feed::Bound::Ambiguous(names) => names,
+                // The pane asked for a topic that is not there. Everything that
+                // IS there is the answer to that.
+                feed::Bound::Missing(_) => bus.topics().map(|(t, _)| t.clone()).collect(),
                 _ => return false,
             }
         };
+        if names.is_empty() {
+            return false;
+        }
         self.topic_pick = Some((pane, super::super::paint::ui::Menu::new(names, Vec::new())));
         true
     }
@@ -2857,15 +2910,20 @@ impl App {
         match which {
             Btn::Save => self.save_layout_now(),
             Btn::Interval => self.config_step_interval(1),
-            // **There is nothing to run.** `node/mod.rs` says the node layer is
-            // deliberately inert — nothing there spawns a process — and this
-            // pane's `View` is built with `query: None` and `activity: &[]`
-            // hardcoded, so no query reaches an executor and no response comes
-            // back. Saying so is the point: a button that silently does nothing
-            // is the same lie as a caret that will not open, and the operator
-            // has no other way to find out which of the two this is.
+            // **There is no QUERY to run.** Not, any longer, because the node
+            // layer is inert: `node::Manager` spawns nodes and their points
+            // reach panes. What is missing is narrower and this now says which
+            // — this pane's `View` is built with `query: None` and
+            // `activity: &[]` hardcoded, so there is no query for a runtime to
+            // be given. The old wording ("the node layer does not execute")
+            // described a state that has passed, and would have sent an
+            // operator looking for the wrong thing.
+            //
+            // Saying so at all is the point: a button that silently does
+            // nothing is the same lie as a caret that will not open, and the
+            // operator has no other way to tell the two apart.
             Btn::Run => self.say(
-                "no query runtime yet — the node layer does not execute",
+                "nothing to run — this pane has no query, only a source",
                 Severity::Warn,
             ),
         }
@@ -10440,12 +10498,21 @@ mod tests {
         ));
         app.slide_ms = 0;
 
-        // Before anything is published: the pane is UNBOUND and keeps the
-        // placeholder. An empty bus must not make every pane report a fault.
+        // Before anything is published: the pane is UNBOUND, and says so in the
+        // operator's terms. An empty bus must not make a pane report a fault —
+        // there is nothing wrong with a console whose services are not running
+        // — but it must not say `no data layer` either, which described the
+        // state of this CODEBASE at a moment that has passed and told an
+        // operator nothing they could act on.
         let f = frame(&mut app, 120, 20);
         assert!(
-            f.contains("no data layer"),
-            "an empty bus should leave the placeholder alone:\n{f}"
+            f.contains("no feed is running"),
+            "an empty bus names the state, not a fault:\n{f}"
+        );
+        assert!(
+            f.contains("quantui service add"),
+            "and names what would fix it — a pane cannot start a service, so \
+             this is the one state whose answer is a command and not a key:\n{f}"
         );
 
         let schema: Schema = serde_json::from_value(serde_json::json!({
@@ -11479,6 +11546,295 @@ mod tests {
                 }
             }
         }
+
+        // ---- THE TABLE PANE -------------------------------------------
+        //
+        // The third key surface, and the one that had no published table at
+        // all: its keys lived only in the `match` inside `App::table_key`, so
+        // nothing could render a hint from them. The pane that most needed to
+        // say "press this to attach a feed" therefore said `set \`topic\` to
+        // one of these` — a config-file instruction for a gesture that has
+        // worked since the picker was built.
+        //
+        // A FRESH pane per key, bound to a live topic with two rows, because
+        // `table_key` refuses a pane with nothing in it — and refusing there is
+        // correct, so the fixture has to give it something rather than the test
+        // accepting a `false`.
+        for (label, chords) in chords_of("the table pane", super::super::super::widget::feed::KEYS)
+        {
+            for c in chords {
+                let mut app = bound_table_pane();
+                assert!(
+                    app.table_key(&as_event(c)),
+                    "the table pane publishes `{label}`, and pressing {} does \
+                     nothing — `feed::KEYS` names a key `table_key` never bound",
+                    c.display()
+                );
+            }
+        }
+    }
+
+    /// **A pane not drawing a feed says how to attach one, and it works.**
+    ///
+    /// The end-to-end shape of the thing an operator came here to do: services
+    /// are running, and a pane has to be pointed at one. Every piece of that
+    /// worked already — the picker, the write, the redraw — and the pane said
+    /// `set \`topic\` to one of these`, which is an instruction to go and edit a
+    /// file. The gesture was two presses and nothing on screen mentioned it.
+    ///
+    /// Asserted as one chain rather than three tests, because what failed was
+    /// never a step: it was that the steps existed and the screen did not join
+    /// them up. The hint is read off the SCREEN and the key is taken from
+    /// `feed::KEYS`, so this cannot pass on a pane that offers one key and
+    /// answers another.
+    #[test]
+    fn a_pane_says_how_to_attach_a_feed_and_that_key_attaches_it() {
+        use crate::node::schema::Schema;
+        let mut app = App::new(workspace(Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("table")],
+        )));
+        app.slide_ms = 0;
+
+        // TWO feeds, so the console declines to guess and has to ask.
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            for node in ["gen", "news"] {
+                let schema: Schema = serde_json::from_value(serde_json::json!({
+                    "measurement": "m",
+                    "tags": [{"id": "k"}],
+                    "fields": [{"id": "v", "type": "integer"}],
+                }))
+                .expect("a well-formed schema");
+                bus.declare(node, schema.clone()).expect("declared");
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"k": node}, "fields": {"v": 1}, "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish(node, p).expect("landed");
+            }
+        }
+
+        let f = frame(&mut app, 100, 20);
+        assert!(
+            f.contains("several feeds are running"),
+            "the pane must say it is declining to guess:\n{f}"
+        );
+        let hint = super::super::super::widget::feed::attach_hint();
+        assert!(
+            f.contains(&hint),
+            "the pane lists the feeds and never says how to pick one — it drew \
+             no `{hint}`:\n{f}"
+        );
+        assert!(
+            !f.contains("set `topic`"),
+            "and does not send the operator to a config file for something a \
+             key does:\n{f}"
+        );
+
+        // The key the hint names — taken from the published table, not typed
+        // here, so the two cannot drift.
+        let (label, _) = super::super::super::widget::feed::KEYS
+            .iter()
+            .find(|(_, what)| what.starts_with("act on"))
+            .expect("the table publishes the row key");
+        let chords =
+            super::super::super::input::keys::parse_label(label).expect("a pressable label");
+        for c in chords {
+            app.handle_key(as_event(c));
+        }
+        assert!(
+            app.topic_pick.is_some(),
+            "the key the pane advertises did not open the picker"
+        );
+
+        app.handle_key(key(KeyCode::Enter, false));
+        let f = frame(&mut app, 100, 20);
+        assert!(
+            f.contains("gen.m") && !f.contains("several feeds"),
+            "choosing a feed did not bind the pane to it:\n{f}"
+        );
+    }
+
+    /// **A pane whose topic went away can be re-pointed from the pane.**
+    ///
+    /// It could not. `open_topic_pick` opened only from `Ambiguous`, so a stored
+    /// `topic` naming a node that is no longer running — renamed, disabled, or
+    /// mistyped — drew "no such topic" and answered nothing at all. The one
+    /// state where an operator most needs to re-point a pane was the only state
+    /// with no way to, and the config editor was the way back.
+    #[test]
+    fn a_pane_whose_topic_is_gone_can_still_be_re_pointed() {
+        let mut app = bound_table_pane();
+        let pane = app.focused_pane().map(Tile::id).expect("a pane");
+        app.set_leaf_config(pane, &serde_json::json!({ "topic": "gen.gone" }));
+
+        let f = frame(&mut app, 100, 20);
+        assert!(
+            f.contains("no such topic"),
+            "the pane owes the operator the reason:\n{f}"
+        );
+        assert!(
+            f.contains(&super::super::super::widget::feed::attach_hint()),
+            "and the way out, because a feed IS running:\n{f}"
+        );
+
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            app.topic_pick.is_some(),
+            "a pane pointed at a topic that is gone must still offer the ones \
+             that are there"
+        );
+    }
+
+    /// **Nothing the console DRAWS may name a chord that does nothing.**
+    ///
+    /// The other direction of the same class, and the one the published-table
+    /// test cannot reach: a `KeyTable` is checked because a surface chose to
+    /// publish it, and every hint that went stale did so by being a string
+    /// literal that no table knew about. Three were live at once —
+    ///
+    /// * the opening status line, first thing on every session's first frame,
+    ///   advertising `Ctrl-w n add` for as long as the window leader had been
+    ///   single Alt chords;
+    /// * the query box, on the tab an operator opens to attach a source, saying
+    ///   `press e to write one, F5 to run it` after the query editor was
+    ///   deleted;
+    /// * `--help`, which had the same rot and got the FIRST version of this
+    ///   test (`the_help_text_only_advertises_real_bindings`, in `main.rs`).
+    ///
+    /// That test read one string. This one reads the SCREEN, in the states an
+    /// operator actually sees, so a hint cannot escape it by being drawn from
+    /// somewhere nobody thought to check.
+    ///
+    /// Chord-SHAPED tokens only — `C-r`, `A-d`, `F5`, and the `Ctrl-`/`alt-`
+    /// spellings that are how the rot arrived. Bare-letter hints (`Enter to
+    /// choose one`) are the published tables' job, above: a bare letter cannot
+    /// be told from an ordinary word, and guessing would make this test
+    /// unmaintainable rather than strict.
+    #[test]
+    fn no_drawn_hint_names_a_key_that_does_nothing() {
+        // Reserved keys, answered in code rather than through the keymap. Both
+        // are refused by `parse_binding` on purpose, so they can never appear
+        // in a binding and would otherwise fail every frame that mentions them.
+        const RESERVED: &[&str] = &["Esc", "esc"];
+
+        /// A state worth looking at: what to call it, and how to reach it.
+        type State = (&'static str, fn() -> App);
+
+        let states: Vec<State> = vec![
+            ("the opening frame", sample_app),
+            ("a bound table pane", bound_table_pane),
+            ("a table pane with nothing running", || {
+                App::new(workspace(Tile::split(
+                    SplitLayout::Cols,
+                    vec![Tile::leaf("table")],
+                )))
+            }),
+            ("a table pane whose topic is gone", || {
+                let mut app = bound_table_pane();
+                let pane = app.focused_pane().map(Tile::id).expect("a pane");
+                app.set_leaf_config(pane, &serde_json::json!({ "topic": "nope.gone" }));
+                app
+            }),
+            ("the config editor", || {
+                let mut app = bound_table_pane();
+                app.do_action("config", None);
+                app
+            }),
+            ("the help page", || {
+                let mut app = sample_app();
+                app.help = true;
+                app
+            }),
+        ];
+
+        let modes = ["normal", "pane", "container", "resize"];
+        let mut checked = 0;
+        for (what, build) in states {
+            let mut app = build();
+            let text = frame(&mut app, 120, 30);
+            for tok in text.split_whitespace() {
+                let tok = tok.trim_matches(|c: char| matches!(c, '·' | ',' | '(' | ')' | '`'));
+                let shaped = tok.len() >= 2
+                    && (tok.starts_with("C-")
+                        || tok.starts_with("A-")
+                        || tok.starts_with("Ctrl-")
+                        || tok.starts_with("alt-")
+                        || (tok.starts_with('F') && tok[1..].chars().all(|c| c.is_ascii_digit())));
+                if !shaped || RESERVED.contains(&tok) {
+                    continue;
+                }
+                // Spelled the way the console displays chords (`C-r`), which
+                // `Chord::parse` reads as `ctrl-r` — the same normalisation the
+                // keybinding file gets.
+                let spelling = tok.replace("C-", "ctrl-").replace("A-", "alt-");
+                let Some(chord) = Chord::parse(&spelling) else {
+                    panic!(
+                        "{what} draws `{tok}`, which is not even a parseable chord — \
+                         an operator reading it has been told to press nothing"
+                    );
+                };
+                let bound = modes.iter().any(|m| {
+                    app.keymap
+                        .resolve_preview(m, &Pending::default(), chord)
+                        .is_some()
+                });
+                assert!(
+                    bound,
+                    "{what} draws `{tok}`, and no binding in any mode answers it. \
+                     A hint is a promise; render it from the keymap \
+                     (`Keymap::key_for`) or from the surface's `KeyTable`, never \
+                     as a literal.\n{text}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 4,
+            "only {checked} chord-shaped hints were found on screen — either the \
+             console stopped naming keys, or the states above stopped drawing \
+             the ones they were chosen for, and this test has gone inert"
+        );
+    }
+
+    /// A focused `table` pane, bound to one live topic with two rows.
+    ///
+    /// The state every table-pane key needs to be pressed in. Published
+    /// directly onto the bus rather than through a subprocess, so what is being
+    /// tested is the console and not whether python is installed — that the
+    /// real scripts agree with this shape is `node::manager`'s to prove.
+    fn bound_table_pane() -> App {
+        use crate::node::schema::Schema;
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [
+                {"id": "px", "type": "decimal"},
+                {"id": "venue", "type": "text"},
+            ],
+        }))
+        .expect("a well-formed schema");
+        let mut bus = app.bus.lock().expect("the bus");
+        bus.declare("gen", schema.clone()).expect("declared");
+        for (sym, px) in [("AAPL", "184.90"), ("MSFT", "412.05")] {
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"symbol": sym},
+                    "fields": {"px": px, "venue": "XNAS"},
+                    "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish("gen", p).expect("landed");
+        }
+        drop(bus);
+        app
     }
 
     /// **The class test, run backwards: a handler may not answer a key its

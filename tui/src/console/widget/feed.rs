@@ -174,6 +174,47 @@ pub fn columns(topic: &Topic, config: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// **The keys a table pane answers, published as data.**
+///
+/// The table pane is a key surface like the grid and the config editor, and it
+/// was the only one whose keys existed nowhere but the `match` in
+/// `App::table_key`. That is the exact shape [`keys`](super::super::input::keys)
+/// exists to retire: nothing could render a hint from them, so the pane that
+/// most needed to say "press this to attach a feed" said `set \`topic\` to one
+/// of these` instead — a config-file instruction for something that has had a
+/// one-key picker since the picker was built.
+///
+/// Rendered by [`attach_hint`] and pressed, entry by entry, by
+/// `every_published_key_is_one_its_handler_consumes`.
+pub const KEYS: super::super::input::keys::KeyTable = &[
+    ("j k / ↑ ↓", "move the row cursor"),
+    ("g G", "first / last row"),
+    ("Enter", "act on this row"),
+    ("h l / ← →", "move the column cursor"),
+    ("d d", "delete the column"),
+    ("y y", "yank the column"),
+    ("p P", "paste it after / before"),
+    ("u", "undo a column change"),
+];
+
+/// The key that ATTACHES a feed, and the sentence that offers it.
+///
+/// One spelling, read by every state that needs it — several feeds running,
+/// none running, or a named topic that is not there — because those three lines
+/// were the three places an operator could be told how to bind a pane and none
+/// of them did.
+///
+/// Taken from [`KEYS`] rather than written out, so the class test that presses
+/// every published key is also what keeps this sentence true.
+pub fn attach_hint() -> String {
+    let key = KEYS
+        .iter()
+        .find(|(_, what)| what.starts_with("act on"))
+        .map(|(k, _)| *k)
+        .unwrap_or("Enter");
+    format!("{key} to choose one")
+}
+
 /// Is this column a tag (part of the row's identity) or a field?
 fn is_tag(topic: &Topic, id: &str) -> bool {
     topic.schema.tags.iter().any(|t| t.id == id)

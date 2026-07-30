@@ -643,18 +643,22 @@ pub fn render(
         // operator told us it did not feel like.
         let head: Vec<Span> = if tab == Tab::Source {
             let title = " QUERY ";
-            // **The rule carries the way IN.** The console hides the terminal
-            // cursor and draws its own, only where something is being typed —
-            // so a box holding a stored query shows text and no caret, which
-            // reads as "not editable" rather than "not being edited". The empty
-            // box always said `press e`; a filled one said nothing at all, and
-            // was reported as the UI having no cursor.
+            // **The rule carries the way IN — when there is one.** The console
+            // hides the terminal cursor and draws its own, only where something
+            // is being typed, so a box holding a stored query shows text and no
+            // caret, which reads as "not editable" rather than "not being
+            // edited". The two-Esc rule answers that: the box is a vim editor,
+            // Esc leaves INSERT and Esc again closes.
+            //
+            // The IDLE half used to say ` e to edit `, and `e` opens nothing —
+            // the query editor went with the old data layer. An affordance
+            // drawn on a rule is the most believable kind there is, and this one
+            // was drawn on every frame of the tab an operator opens to attach a
+            // source. Nothing is drawn now; restore the label with the key.
             let hint = if v.query.is_some() {
-                // The two-Esc rule, where it is needed. The box is a vim
-                // editor: Esc leaves INSERT, Esc again closes.
                 " esc esc to close "
             } else {
-                " e to edit "
+                ""
             };
             let dashes = (right.width as usize).saturating_sub(
                 super::super::paint::text::cols(title) + super::super::paint::text::cols(hint) + 1,
@@ -1262,31 +1266,26 @@ fn render_editor(
     // the SOURCE tab was a blank rectangle with nothing anywhere saying a query
     // goes in it.
     if sql.is_empty() && editing.is_none() {
-        // `e`, NOT Enter. Enter opens the SOURCE LIST — an operator following
-        // this line got a dropdown over the box they were trying to type in,
-        // and the row that told them to press it is the one place that should
-        // have known better. Same mistake as the ` s save` the status line used
-        // to name, and the same test now covers both.
+        // **NAMES NO KEY**, because there is no key. This line said "press e to
+        // write one, F5 to run it" and neither existed: the query editor was
+        // deleted with the old data layer, this pane's `View` is built with
+        // `query: None` hardcoded, and no runtime would have run the result. So
+        // the SOURCE tab — the one an operator opens to attach a data source —
+        // spent every frame naming two dead keys, on the same screen as a live
+        // control that works and says nothing about itself.
+        //
+        // What is true is stated instead, and the live gesture is the one that
+        // gets named. Restore the keys here when a query runtime lands, and add
+        // them to `KEYMAP` in the same change — the class test presses whatever
+        // that table publishes, which is what will keep the two together.
         let hint = vec![
             Line::from(Span::styled(
-                " no query yet — press e to write one, F5 to run it",
-                theme.muted(),
-            )),
-            Line::from(""),
-            // A STARTER, because "write a query" is not help if you do not know
-            // what this source answers to. `INFO FOR DB` is SurrealQL's "what
-            // is in here" and needs nothing to exist yet.
-            Line::from(Span::styled(
-                "   INFO FOR DB;                    what tables exist",
-                theme.muted(),
-            )),
-            Line::from(Span::styled(
-                "   SELECT * FROM trade LIMIT 20;   the first rows of one",
+                " no query runtime yet — this source needs no query",
                 theme.muted(),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                " a source that needs no query leaves this empty",
+                "   Enter   choose which node feeds this pane",
                 theme.muted(),
             )),
         ];
@@ -3428,21 +3427,29 @@ mod tests {
         );
     }
 
-    /// **A box that is not being typed into says how to start.**
+    /// **An idle query box offers no way in, because there is none.**
     ///
-    /// The console hides the terminal cursor and draws its own, only where
-    /// something is being typed. So a query box holding a stored query shows
-    /// text and no caret — which reads as "not editable" rather than "not being
-    /// edited", and was reported as the UI having no cursor at all. The EMPTY
-    /// box always said `press e`; a filled one said nothing.
+    /// This test used to require the opposite. It asserted the box said `e to
+    /// edit`, and passed for as long as `e` opened nothing — the query editor
+    /// went with the old data layer — so the one test watching this surface was
+    /// what held the lie in place. A string test against a string is worth
+    /// exactly nothing when both halves are prose.
+    ///
+    /// Now it watches for the return of ANY key name on a surface that answers
+    /// none, which is the invariant that was wanted all along. When a query
+    /// runtime lands, the key goes back here AND into `KEYMAP`, and
+    /// `every_published_key_is_one_its_handler_consumes` starts pressing it.
     #[test]
-    fn a_query_box_that_is_not_being_typed_into_says_how_to_start() {
+    fn an_idle_query_box_names_no_key_it_cannot_answer() {
         let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
         let idle = draw_with(Tab::Source, &config, &[], 74, 14);
-        assert!(
-            idle.contains("e to edit"),
-            "a stored query offers the way in: {idle}"
-        );
-        assert!(idle.contains("SELECT 1"), "and still shows itself: {idle}");
+        assert!(idle.contains("SELECT 1"), "it still shows itself: {idle}");
+        for dead in ["e to edit", "press e", "F5"] {
+            assert!(
+                !idle.contains(dead),
+                "the query box advertises `{dead}`, and nothing answers it — \
+                 the query editor was deleted with the old data layer: {idle}"
+            );
+        }
     }
 }

@@ -643,10 +643,47 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             // placeholder below — it never asked for anything.
             None => {
                 let lines: Vec<Line> = match &bound {
-                    feed::Bound::Missing(why) => vec![Line::styled(
-                        format!("{} — {why}", widget.kind),
-                        theme.muted(),
-                    )],
+                    // WHY, and then the way out. The reason alone left the
+                    // operator with a pane that had named a topic, lost it, and
+                    // offered nothing — while other feeds were running and one
+                    // key would have re-pointed it. The offer is made only when
+                    // the bus has something to offer, because `open_topic_pick`
+                    // refuses an empty one and a hint the handler will not
+                    // honour is the defect this whole pass is about.
+                    feed::Bound::Missing(why) => {
+                        let mut v = vec![Line::styled(
+                            format!("{} — {why}", widget.kind),
+                            theme.muted(),
+                        )];
+                        if bus.topics().next().is_some() {
+                            v.push(Line::styled(
+                                format!("  {}", feed::attach_hint()),
+                                theme.muted(),
+                            ));
+                        }
+                        v
+                    }
+                    // NOTHING IS RUNNING. There is no gesture for this — a pane
+                    // cannot start a service — so this names the command that
+                    // can, rather than a key that would do nothing. It used to
+                    // fall through to `no data layer`, which described the state
+                    // of the CODEBASE at a moment that has passed: the data
+                    // layer is here, and what is missing is a registered node.
+                    feed::Bound::Unbound => vec![
+                        Line::styled(
+                            format!("{} — no feed is running", widget.kind),
+                            theme.muted(),
+                        ),
+                        Line::from(""),
+                        Line::styled(
+                            "  quantui service add <script>   register one",
+                            theme.muted(),
+                        ),
+                        Line::styled(
+                            "  quantui service list           what is registered",
+                            theme.muted(),
+                        ),
+                    ],
                     // Feeds ARE running; the console is declining to guess
                     // which. ONE PER LINE, because with four running the
                     // comma-separated form ran off the pane edge and the
@@ -664,7 +701,18 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                                 Span::styled(n.clone(), Style::default().fg(theme.accent)),
                             ])
                         }));
-                        v.push(Line::styled("  set `topic` to one of these", theme.muted()));
+                        // **The GESTURE, not the config key.** This line said
+                        // "set `topic` to one of these" — a config-file
+                        // instruction, for a pane that has answered a one-key
+                        // picker since the picker was built. An operator who
+                        // read it went looking for a file, and the one thing
+                        // that would have taken them two presses was the one
+                        // thing the pane never mentioned. Rendered from
+                        // `feed::KEYS` so it says whatever that handler answers.
+                        v.push(Line::styled(
+                            format!("  {}", feed::attach_hint()),
+                            theme.muted(),
+                        ));
                         v
                     }
                     _ => Vec::new(),

@@ -681,6 +681,42 @@ impl Keymap {
         out
     }
 
+    /// **The key that fires `action` in `mode`, spelled the way it is drawn.**
+    ///
+    /// The reverse of [`Self::resolve`], and the one thing that lets a hint name
+    /// a VERB instead of a keystroke. A hint written as a literal — `"Ctrl-w n
+    /// add"` on the opening status line — is a promise nothing keeps: the window
+    /// leader became single Alt chords and the line went on advertising a chord
+    /// no operator could press, on the very first frame of every session. It is
+    /// also wrong for anyone who set `mod_key` or wrote a `keybindings.toml`,
+    /// because a literal cannot know what they chose.
+    ///
+    /// Rendered through here it cannot go stale: the hint says whatever is bound
+    /// today, in this operator's build, or — when nothing is — says nothing at
+    /// all rather than naming a dead key.
+    ///
+    /// The SHORTEST sequence wins — `g t` and `alt-Tab` may both reach a tab,
+    /// and a hint should offer the one that is fewer presses. Ties break on
+    /// DECLARATION order, which is not arbitrary: the defaults are hand-ordered
+    /// and the first spelling of an action is the one its author considers
+    /// primary, so `find` offers `C-r` rather than the `A-D` an alphabetical
+    /// tie-break picked — a chord one shift key away from `A-d`, which adds a
+    /// pane. `overlay` replaces a default IN PLACE, so an operator who rebinds
+    /// the primary still sees their own key here.
+    pub fn key_for(&self, mode: &str, action: &str) -> Option<String> {
+        self.for_mode(mode)
+            .filter(|b| b.action == action)
+            .map(|b| {
+                b.seq
+                    .iter()
+                    .map(Chord::display)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            // `min_by_key` keeps the FIRST minimum, which is the tie-break.
+            .min_by_key(|k| k.chars().count())
+    }
+
     /// Every binding, defaults and overlay — **tests only**.
     ///
     /// It used to be reachable from production, and `:keys` used it for its
