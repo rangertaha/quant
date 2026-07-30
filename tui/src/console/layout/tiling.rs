@@ -11286,6 +11286,106 @@ mod tests {
         assert_eq!(app.level(), "pane", "and it stayed at rest");
     }
 
+    /// **A direction key reaches a sibling TAB, as i3 does.**
+    ///
+    /// `notes.md` recorded this as an open question: `Orientation::Stack`
+    /// matched no direction, so the ascent walked past every tabbed container
+    /// and `g t` was the only way in — at any depth. The answer is i3's: a
+    /// tabbed container's titles run across the top, so `h`/`l` walk them; a
+    /// stacked container's run down the side, so `j`/`k` do.
+    #[test]
+    fn a_direction_key_reaches_a_sibling_tab() {
+        use super::super::tile::WidgetSpec;
+
+        // A workspace holding a TABBED container of two panes.
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Tabbed,
+                vec![
+                    Tile::leaf("health").named("one"),
+                    Tile::leaf("perf").named("two"),
+                ],
+            )
+            .named("ws")],
+        ));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 24);
+        let first = app.focused_pane().map(Tile::id).expect("a pane");
+
+        app.do_action("focus-right", None);
+        let second = app.focused_pane().map(Tile::id).expect("a pane");
+        assert_ne!(second, first, "`l` did not reach the next tab");
+
+        app.do_action("focus-left", None);
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(first),
+            "and `h` did not come back"
+        );
+
+        // A STACKED container runs the other way: its titles are down the side.
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Stacked,
+                vec![Tile::leaf("health"), Tile::leaf("perf")],
+            )
+            .named("ws")],
+        ));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 24);
+        let top = app.focused_pane().map(Tile::id).expect("a pane");
+        app.do_action("focus-right", None);
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(top),
+            "a stacked container is vertical: `l` is not its axis"
+        );
+        app.do_action("focus-down", None);
+        assert_ne!(
+            app.focused_pane().map(Tile::id),
+            Some(top),
+            "`j` did not reach the next entry of a stack"
+        );
+        let _ = WidgetSpec::new("table");
+    }
+
+    /// **A direction key never leaves the workspace it is in.**
+    ///
+    /// The ROOT container is `Tabbed` — its children are the workspaces — so
+    /// the moment tabbed containers became navigable by direction, `l` from the
+    /// rightmost pane of workspace 1 could walk into workspace 2. A focus key
+    /// that silently changes workspace is not a focus key.
+    ///
+    /// Workspaces are reached by `$mod-1..9` and `$mod-Tab`, deliberately, and
+    /// that is the whole reason the root is not a spatial container.
+    #[test]
+    fn a_direction_key_stays_inside_its_workspace() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 24);
+        let ws = app.tree.focus_path().first().copied().expect("a workspace");
+
+        // Walk right until it stops moving, then once more.
+        for _ in 0..12 {
+            app.do_action("focus-right", None);
+        }
+        assert_eq!(
+            app.tree.focus_path().first().copied(),
+            Some(ws),
+            "focus-right walked out of the workspace it started in"
+        );
+        for _ in 0..12 {
+            app.do_action("focus-down", None);
+        }
+        assert_eq!(
+            app.tree.focus_path().first().copied(),
+            Some(ws),
+            "focus-down walked out of the workspace it started in"
+        );
+    }
+
     /// **`3j` moves three rows — counts come free from the trie.**
     ///
     /// The concrete payoff of making the widget's keys DATA. They were a

@@ -163,9 +163,16 @@ container — half of `hjkl` dead at any moment.
 
 Two facts to design around:
 
-- **Tabs and stacks are invisible to `hjkl`.** `Orientation::Stack` matches no
-  direction, so the ascent walks past them: no direction key reaches a sibling
-  tab, at any depth. `g t` / `g T` are the only way in.
+- ~~**Tabs and stacks are invisible to `hjkl`.**~~ **ANSWERED, i3's way.** A
+  tabbed container's titles run across the top, so `h`/`l` walk them; a stacked
+  container's run down the side, so `j`/`k` do. `SplitLayout::nav_orientation`
+  is that axis, kept apart from `orientation` — which still says `Stack`,
+  because the renderer and the breadcrumb are asking how children are LAID OUT,
+  not which way a direction key travels. `g t` / `g T` still work.
+  **The workspace strip is exempt**, and has to be said now: the root is a stack
+  whose children are workspaces, so without it `l` off the last pane of
+  workspace 1 walked into workspace 2. It held by accident while `Stack` matched
+  nothing.
 - **`move_focused` ascends the same way**, and already descends into a
   neighbouring container and extracts outward — so "move in" and "move out" are
   consequences of pressing a direction, not verbs to add.
@@ -200,7 +207,7 @@ The grid today, as a shape rather than a specification:
 No separate edit mode to name and no separate way out — a chart's POINT and a
 form's VALUE work identically, and the console needs to know none of it.
 
-### Widget keymaps must be DATA — the one real piece of work
+### Widget keymaps must be DATA — DONE
 
 Today they cannot be. The grid's keys are a `match` on the key code and its help
 is a hand-written list, whose own doc comment says it: *"these are not keymap
@@ -334,8 +341,9 @@ keymaps as data. Everything else is a rebinding of a verb that already works.
    resting level where the widget does *not* hold the keyboard is the one real
    behavioural change, and the rest follows from it. Fallback: rest at the
    widget's outermost level and reach PANE with `Esc`.
-2. **Should `hjkl` reach into a stack?** Settled for rows/cols — spatial, as the
-   code already does. Open only for tabs, which no direction currently reaches.
+2. ~~**Should `hjkl` reach into a stack?**~~ **Answered: yes, on the stack's own
+   axis** — tabbed is horizontal, stacked is vertical, as i3 has it. See the
+   note above, including the workspace-strip exemption it forced.
 3. **`i` into a container — first child, or last focused?** Last-focused makes
    `o i` a round trip that returns you where you were.
 4. **`o` at the outermost container** — today it says "already the outermost".

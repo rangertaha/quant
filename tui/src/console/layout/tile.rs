@@ -126,6 +126,30 @@ impl SplitLayout {
         }
     }
 
+    /// The axis a DIRECTION key travels along in this container.
+    ///
+    /// **Not the same question as [`orientation`](Self::orientation).** That one
+    /// says how children are laid out on screen, and for a tabbed or stacked
+    /// container the answer is "on top of each other" — which is why it is
+    /// `Stack` and why the renderer and the breadcrumb must keep asking it.
+    ///
+    /// But a tabbed container still has an AXIS: its titles run across the top,
+    /// so left and right are what "the next one" means. A stacked container's
+    /// run down the side, so up and down are. i3 does exactly this, and it is
+    /// the reason `focus right` walks a tab bar there.
+    ///
+    /// Before this, `Stack` matched no direction at all: the ascent in
+    /// [`focus_dir`](Tile::focus_dir) walked straight past every tabbed
+    /// container, so NO direction key reached a sibling tab at any depth and
+    /// `g t` was the only way in. That was recorded as an open question rather
+    /// than a decision; this is the decision, and it is i3's.
+    pub fn nav_orientation(self) -> Orientation {
+        match self {
+            SplitLayout::Cols | SplitLayout::Tabbed => Orientation::Horizontal,
+            SplitLayout::Rows | SplitLayout::Stacked => Orientation::Vertical,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             SplitLayout::Rows => "rows",
@@ -758,7 +782,28 @@ impl Tile {
                 ..
             } = split
             {
-                if layout.orientation() != dir.orientation() {
+                // **THE WORKSPACE STRIP IS NOT SPATIAL.** The root's children
+                // are the workspaces, and it is a stack; the moment tabbed
+                // containers became navigable by direction, `l` from the
+                // rightmost pane of workspace 1 walked into workspace 2. A
+                // focus key that silently changes workspace is not a focus key.
+                //
+                // Only a stack AT THE ROOT is exempt, because only that one
+                // holds workspaces — a tabbed container nested anywhere else is
+                // an ordinary container whose tabs `l` should reach. A root that
+                // is `Cols` keeps working exactly as it did.
+                //
+                // This held by accident before: `Stack` matched no direction, so
+                // the ascent skipped every tabbed container including this one.
+                // Making tabs navigable is what turned it into something that
+                // has to be said.
+                if depth == 0 && layout.orientation() == Orientation::Stack {
+                    continue;
+                }
+                // NAV orientation, not layout orientation: a tabbed container
+                // stacks its children on screen but still runs left-to-right,
+                // so `l` reaches the next tab. See `nav_orientation`.
+                if layout.nav_orientation() != dir.orientation() {
                     continue;
                 }
                 let target = if dir.forward() {
