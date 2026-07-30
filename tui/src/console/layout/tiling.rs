@@ -723,6 +723,13 @@ struct ConfigEdit {
     follow: bool,
     /// The source dropdown.
     picker: super::super::widget::config::Picker,
+    /// The opening question's list: which node this pane configures.
+    ///
+    /// Per editor, and holding its own selection, because two config panes can
+    /// be on screen and each is asking about a different pane. A list rebuilt
+    /// from the registry every frame would draw fine and lose the highlight the
+    /// moment a feed ticked.
+    nodes: super::super::paint::ui::Menu,
 }
 
 impl ConfigEdit {
@@ -736,6 +743,7 @@ impl ConfigEdit {
             row: 0,
             follow: false,
             picker: super::super::widget::config::Picker::default(),
+            nodes: super::super::paint::ui::Menu::default(),
         }
     }
 }
@@ -2683,6 +2691,16 @@ impl App {
     /// pane happened to be focused when a layout file was read. `$mod-c` knows
     /// better and inserts its own entry with the pane it was opened on.
     fn reconcile_configs(&mut self) {
+        // The opening list, refreshed with the registry. Only when it would
+        // CHANGE, so the operator's highlight survives a redraw.
+        let menu = self.node_menu();
+        for c in self.configs.values_mut() {
+            if c.nodes.options != menu.options {
+                let sel = c.nodes.sel.min(menu.options.len().saturating_sub(1));
+                c.nodes = menu.clone();
+                c.nodes.sel = sel;
+            }
+        }
         let panes = self.config_panes();
         self.configs.retain(|id, _| panes.contains(id));
         for id in panes {
@@ -2801,6 +2819,19 @@ impl App {
             self.row_menu = None;
             self.dirty = true;
         }
+    }
+
+    /// Is the focused editor still on its opening question?
+    ///
+    /// One answer, read by the key path and the draw path, so what the keys
+    /// drive and what is on screen cannot disagree.
+    fn config_pick_node(&self) -> bool {
+        let Some(target) = self.config_target() else {
+            return false;
+        };
+        let (kind, config) = self.pane_config(target);
+        super::super::widget::kind::takes_a_feed(&kind)
+            && super::super::widget::feed::node_of(&config).is_none()
     }
 
     /// The row menu, but only if it belongs to the FOCUSED pane.
@@ -2961,6 +2992,31 @@ impl App {
         // No editor state means no editor: the key is not this surface's.
         if self.focused_config_mut().is_none() {
             return false;
+        }
+        // **THE OPENING QUESTION OWNS THE KEYS.** While a pane has no node
+        // there is exactly one thing to do, so every key drives that list and
+        // none reaches tabs that are not on screen.
+        if self.config_pick_node() {
+            use super::super::paint::ui::Picked;
+            let Some(c) = self.focused_config_mut() else {
+                return false;
+            };
+            let picked = match c.nodes.handle(k.code) {
+                Picked::Chosen(i) => c.nodes.options.get(i).cloned(),
+                // Esc leaves the editor entirely: there is no level to step
+                // back to, and an Esc that did nothing here would be the one
+                // key an operator tries when they change their mind.
+                Picked::Cancelled => {
+                    self.do_action("config", None);
+                    return true;
+                }
+                Picked::Moved | Picked::Ignored => None,
+            };
+            if let Some(node) = picked {
+                self.set_config_key("node", serde_json::Value::String(node));
+            }
+            self.dirty = true;
+            return true;
         }
         let c = self.focused_config_mut().expect("just checked");
         let consumed = match k.code {
@@ -6003,7 +6059,11 @@ impl App {
                 title: &title,
                 node: node.as_deref(),
                 pick_node: super::super::widget::kind::takes_a_feed(&title) && node.is_none(),
-                nodes: &node_menu,
+                nodes: self
+                    .configs
+                    .get(&pane)
+                    .map(|c| &c.nodes)
+                    .unwrap_or(&node_menu),
                 config: &config,
                 picker: &c.picker,
                 // WHICH SIDE HAS THE KEYBOARD, and `None` for every editor that
@@ -11275,9 +11335,31 @@ mod tests {
             "it drew tabs over an unanswered question:\n{f}"
         );
 
-        // Answer it, and the editor it was hiding appears.
+        // ANSWERED WITH THE KEYBOARD, which is the only way an operator has:
+        // the list owns every key while the question is up.
         let target = app.config_target().expect("an editor is open");
-        app.set_leaf_config(target, &serde_json::json!({ "node": "gen" }));
+        // Read the highlight off the editor's OWN list rather than naming a
+        // node: `reconcile_configs` keeps that list in step with the registry,
+        // and what is registered is a property of the machine, not of this
+        // test.
+        let want = app
+            .configs
+            .values()
+            .next()
+            .and_then(|c| c.nodes.value().map(str::to_string));
+        let Some(want) = want else {
+            eprintln!("SKIPPED: no nodes registered on this machine");
+            return;
+        };
+        app.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(
+            app.pane_config(target)
+                .1
+                .get("node")
+                .and_then(|v| v.as_str()),
+            Some(want.as_str()),
+            "choosing from the list did not bind the pane"
+        );
         let f = frame(&mut app, 140, 24);
         assert!(!f.contains("which node?"), "still asking:\n{f}");
         assert!(f.contains("SOURCE"), "the rail did not come back:\n{f}");
