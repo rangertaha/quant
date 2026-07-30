@@ -215,14 +215,34 @@ pub fn name_of(script: &str) -> String {
 /// edit it. A registration that said `gen.py` and silently became
 /// `python3 gen.py` would be a command nobody could see.
 pub fn command_for(script: &str, args: &[String]) -> Vec<String> {
-    let ext = Path::new(script)
+    // **ABSOLUTE, when the script is a file that exists.**
+    //
+    // A registration outlives the shell that made it. `quantui service add
+    // services/gen.py`, run from the crate root, stored that relative path —
+    // and the console then spawned it from wherever IT was started, so the node
+    // died with "can't open file '/tmp/services/gen.py'". The operator had done
+    // nothing wrong and the error named a path they never typed.
+    //
+    // Resolved HERE rather than at spawn time so the stored `command` is the
+    // whole truth: `list` shows exactly what will run, which is this function's
+    // stated reason for existing at all.
+    //
+    // A name that is not a path on disk — `sh`, `python3`, a program on `PATH` —
+    // is left exactly as given. Canonicalising those is not possible and not
+    // wanted: resolution against `PATH` is the operating system's job, and
+    // freezing today's answer would break the day it moves.
+    let resolved = std::fs::canonicalize(script)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| script.to_string());
+    let ext = Path::new(&resolved)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     let mut argv = match ext.as_deref() {
-        Some("py") => vec!["python3".to_string(), script.to_string()],
-        Some("sh") => vec!["sh".to_string(), script.to_string()],
-        _ => vec![script.to_string()],
+        Some("py") => vec!["python3".to_string(), resolved],
+        Some("sh") => vec!["sh".to_string(), resolved],
+        _ => vec![resolved],
     };
     argv.extend(args.iter().cloned());
     argv
@@ -368,12 +388,60 @@ mod tests {
     /// The stored command is the whole truth — nothing is worked out later.
     #[test]
     fn the_interpreter_is_recorded_not_inferred_at_spawn() {
+        // A path that EXISTS is stored absolute — see below for why. Built from
+        // a real file in this crate so the test does not depend on the
+        // directory it happens to be run from.
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gen = here.join("services/gen.py");
+        if gen.is_file() {
+            let argv = command_for(
+                gen.to_str().expect("utf-8"),
+                &["--rate".into(), "10".into()],
+            );
+            assert_eq!(argv[0], "python3", "the interpreter is recorded");
+            assert!(argv[1].ends_with("services/gen.py"));
+            assert_eq!(&argv[2..], ["--rate", "10"]);
+        }
+        // A name that is NOT a file on disk is left exactly as given: resolving
+        // it against `PATH` is the operating system's job, and freezing today's
+        // answer would break the day it moves.
         assert_eq!(
-            command_for("services/gen.py", &["--rate".into(), "10".into()]),
-            ["python3", "services/gen.py", "--rate", "10"]
+            command_for("definitely-not-here.sh", &[]),
+            ["sh", "definitely-not-here.sh"]
         );
-        assert_eq!(command_for("run.sh", &[]), ["sh", "run.sh"]);
-        assert_eq!(command_for("./node", &["-v".into()]), ["./node", "-v"]);
+        assert_eq!(command_for("./nope", &["-v".into()]), ["./nope", "-v"]);
+    }
+
+    /// **A registration outlives the shell that made it.**
+    ///
+    /// `quantui service add services/gen.py`, run from the crate root, stored
+    /// that relative path — and the console then spawned it from wherever IT
+    /// was started, so the node died with `can't open file
+    /// '/tmp/services/gen.py'`. The operator had done nothing wrong and the
+    /// error named a path they never typed.
+    #[test]
+    fn a_relative_script_is_stored_absolute() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gen = here.join("services/gen.py");
+        if !gen.is_file() {
+            eprintln!("SKIPPED: services/gen.py is not there");
+            return;
+        }
+        // Ask from the crate root the way an operator would, with a relative
+        // path, and require what comes back to work from anywhere.
+        let prev = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(here).expect("cd to the crate root");
+        let argv = command_for("services/gen.py", &[]);
+        std::env::set_current_dir(prev).expect("cd back");
+
+        assert!(
+            std::path::Path::new(&argv[1]).is_absolute(),
+            "stored relative, so it breaks from any other directory: {argv:?}"
+        );
+        assert!(
+            std::path::Path::new(&argv[1]).is_file(),
+            "the stored path does not point at the script: {argv:?}"
+        );
     }
 
     /// argv is a LIST. A shell string would re-split an argument containing a
