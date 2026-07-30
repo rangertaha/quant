@@ -42,14 +42,22 @@ them if you would rather see the shape than read it.
   Pure data; every layout operation is a method on it. A leaf holds a
   `WidgetSpec` — a `kind` string plus a config map — which is what a pane's
   binding is *saved* as, whatever ends up reading it.
-- **`kind.rs`** — the catalogue of placeable pane kinds (`health`, `perf`,
-  `table`, `empty`), and the *only* place that list exists. `config.rs` validates
-  a template's `kind` against it, `tiling.rs` builds the picker and the finder
-  from it, and `render.rs` asks it what a kind with no producer should say. Three
-  places used to enumerate the kinds separately, so a kind could be placeable but
-  unreachable by name, or named by a `:` command and absent from the picker. It
-  is also the seam for §3's replacement: when nodes declare themselves, `catalog`
-  reads the registry instead of a compiled-in array and the array goes away.
+- **`kind.rs`** — the catalogue of placeable pane kinds, and the *only* place
+  that list exists. `config.rs` validates a template's `kind` against it,
+  `tiling.rs` builds the picker and the finder from it, and `render.rs` asks it
+  what a kind with no producer should say. Three places used to enumerate the
+  kinds separately, so a kind could be placeable but unreachable by name, or
+  named by a `:` command and absent from the picker.
+
+  **The catalogue is DATA and the renderers are CODE.**
+  `<config>/console/widgets.toml` names the widgets, describes them and orders
+  the picker; `Impl` is the closed set of things that can actually draw
+  (`table`, `health`, `perf`, `empty`). So an operator can rename a widget,
+  reword it, hide it, reorder the picker, or back two entries with one renderer
+  — `trades` and `orders`, both `table` — and cannot invent a way of drawing.
+  Whether a kind takes a feed is a property of the RENDERER, resolved through
+  the catalogue, so it cannot be got wrong in a file. When nodes declare their
+  own widgets (§3) the same `load` reads them; the seam is one function.
 - **`tiling.rs`** — the App. Owns the tree, all transient UI state, and the event
   loop. It is by far the largest module in the crate; §5 says what that costs.
 - **`render.rs`** — the draw walk. A function of the tree plus a `Ctx`, which
@@ -184,10 +192,12 @@ list — `Help`, `Rename`, `Palette`, `CommandLine`, `Picker` — `overlay_activ
 the per-owner predicate, and `App::input_owner()` is the first active entry (or
 `Owner::None`). `handle_key` dispatches on it. **Every shortcut lives under
 `Owner::None`**, so it is structurally unable to fire while anything is typing.
-The list was twice this long before the data layer went: the owners that belonged
-to the widget layer and its config editor (a form, a relations pane, a row-action
-menu, a dropdown, a raw-capturing pane) went with them. The rule is unchanged and
-the list is the thing that grows back, one entry per owner, as surfaces return.
+The list was twice this long before the data layer went, and shorter again since:
+the owners belonging to the old widget layer (a relations pane, a raw-capturing
+pane) went with it, and `Form` and `Dropdown` went with the config pane that
+replaced it — the two most awkward entries, the only pair where one owned the
+keyboard *above* the other. The rule is unchanged and the list is the thing that
+grows back, one entry per owner, as surfaces return.
 
 **And the PAINTER reads the same list.** `overlay_layers()` is `Owner::ALL`
 reversed, so whoever holds the keyboard is painted last and nothing covers them.
@@ -246,7 +256,8 @@ the `Widget` trait with its registry and every built-in widget (`widget/`), and
 the ~3,400-line hand-written config editor (`config_modal.rs`) are all gone.
 SurrealDB left the dependency tree entirely, and with it the `[database]` switch
 in `settings.toml`; `rusqlite` and the `sqlite` cargo feature left with the
-driver that used them.
+driver that used them, came back for a widget store, and have now left again
+with it — the console links no database at all.
 
 **The replacement is now built**, along the lines
 `docs/planning/console-plugins.md` sets out: a data feed is a file and a process
@@ -257,10 +268,10 @@ hand-written per feature.
 What runs today: `node::manager` supervises registered nodes and publishes what
 they say onto `node::bus`; `widget::feed` projects a topic into a `Grid`'s
 inputs, with the columns taken from the node's manifest rather than from
-whichever points have arrived; and the config pane opens on one list of
-registered nodes, then builds its PARAMS tab from the chosen node's declared
-params, saving answers to a SQLite store that the manager reads when it starts
-the process. `services/` carries four producers, two of them live venues.
+whichever points have arrived; and a node's params are read from its own file,
+re-read on every spawn, so a setting is changed by editing
+`<config>/console/nodes/<name>.toml` and letting the node restart. `services/`
+carries four producers, two of them live venues.
 
 Three things had to be true at once and were not, which is why deletion was
 cheaper than migration:
@@ -275,7 +286,8 @@ cheaper than migration:
 - **There were two ingress paths doing the same job**, `fetch.rs` and
   `source::Supervisor`, with two key spaces that had to never collide.
 - **The config editor was written by hand, per feature**, so a new kind of
-  configurable thing cost a new tab.
+  configurable thing cost a new tab. Its generated replacement was built and
+  then deleted too: see §6.
 
 What that means for anyone reading the code today: a `table` pane bound to a
 running node draws its rows. Every OTHER kind — `health`, `perf` — still draws
@@ -303,7 +315,7 @@ with a status header saying which of its parts survived).
 
 ## 4. Configuration
 
-Six optional files under `<config>/console/`, `--config DIR` overriding where
+Seven optional files under `<config>/console/`, `--config DIR` overriding where
 that is. All follow one contract — read if present, defaults if not, a malformed
 one warns rather than refusing to start — and all are **seeded on first run** by
 `config::ensure`, from the one table in `config::all` that every consumer reads.
@@ -311,11 +323,33 @@ one warns rather than refusing to start — and all are **seeded on first run** 
 | File | Holds |
 |---|---|
 | `settings.toml` | console behaviour (`mod_key`, `slide_ms`) |
+| `widgets.toml` | which widgets can be placed, named and described |
 | `theme.toml` | colours, border type, which edges are drawn |
 | `keybindings.toml` | an overlay on the built-in bindings |
 | `commands.toml` | the operator's own words for what a command does |
 | `actions.toml` | what `Enter` offers on a grid's selection |
 | `middleware.toml` | layers in the path of every action event |
+
+**`widgets.toml` is the catalogue, and it is the one file that is not a
+template.** Every other seeded file ships entirely commented out, so it pins
+nothing and a later change to a built-in default still reaches an operator who
+has started the console once. A commented-out catalogue would offer nothing to
+place, and a console where `alt-d` opens an empty picker is not a console — so
+this one ships live, seeded from exactly the list that used to be compiled in.
+An entry names a `kind`, which is a CLOSED set (`table`, `health`, `perf`,
+`empty`): only code draws, so a file can rename, describe, reorder and hide
+widgets, and can back two entries with one renderer — `trades` and `orders`,
+both `table` — but cannot invent a way of drawing. An entry naming a renderer
+this build does not have is reported and skipped, and a file that will not parse
+falls back to the built-ins rather than leaving nothing placeable.
+
+**A node's params live in its own file**, `<config>/console/nodes/<name>.toml`,
+and `Entry::effective_config` re-reads it on every spawn — so changing a setting
+is editing that file and letting the node restart. There was briefly a second
+source: a SQLite `widgets.db` written by an in-console config editor and ranked
+ABOVE the file, which meant the value an operator could read, diff and put in
+version control was the one that lost. The editor and the database are both
+gone; see §6.
 
 **`sources.toml` is no longer among them.** It described the driver-per-kind data
 layer that §3 deleted, and it is not being seeded as an empty list in the
@@ -403,13 +437,31 @@ The target shape, and the correction that came out of building it, are in
 
 ### 6b. ~~Editor state is global, but several editors can be open~~ — retired
 
-Per-leaf editor state, swapped on focus, was the fix; the hand-written editor it
-belonged to has since been deleted with the rest of the data layer. The lesson is
-worth carrying into whatever replaces it: the swap had to happen at the start
-AND end of both `handle_key` and `handle_mouse`, because the key just handled may
-be *what moved focus* (`alt-l` today), and the next reader must not see the state of
-the pane that was left. Parked state had to be dropped when a leaf stopped
-editing, so a leaf id reused by a later pane could not inherit an editor.
+Per-leaf editor state, swapped on focus, was the fix. **Both editors it belonged
+to are now gone**: the hand-written one with the rest of the data layer, and its
+generated replacement — the `config` pane, its `Form` and `Dropdown` input
+owners, and the SQLite store behind it — deleted on purpose. Configuration is a
+file: `widgets.toml` for the catalogue, `nodes/<name>.toml` for a node's params,
+`tree.json` for a pane's own settings.
+
+That is a deliberate trade and worth stating as one. What was lost: setting a
+pane's `view`, or a node's params, without leaving the console. What was gained:
+one place each of those values can be, and that place is a text file an operator
+can read, diff, comment and put in version control — the store ranked ABOVE the
+file, so the readable copy was the one that lost. Two of the eight input owners
+went with it, and they were the two most awkward: the only pair where one owned
+the keyboard *above* the other.
+
+The gestures that are gestures rather than configuration stayed: `Enter` on an
+unbound table pane still opens the topic picker, and the column ops still write
+the pane's column order.
+
+The lesson from the deleted editors is worth carrying into whatever comes next:
+state swapped on focus had to be swapped at the start AND end of both
+`handle_key` and `handle_mouse`, because the key just handled may be *what moved
+focus* (`alt-l` today), and the next reader must not see the state of the pane
+that was left. Parked state had to be dropped when a leaf stopped editing, so a
+leaf id reused by a later pane could not inherit an editor.
 
 ### 6c. The layout tree has one `name` per node, and a leaf can be a tab
 

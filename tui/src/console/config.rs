@@ -1,13 +1,14 @@
 //! The console's **config files** — where they live, and what they say when
 //! nobody has said otherwise.
 //!
-//! Six files under `<config>/console/`, all optional and all following the same
+//! Seven files under `<config>/console/`, all optional and all following the same
 //! contract: read if present, defaults if not, and a malformed one warns rather
 //! than refusing to start.
 //!
 //! | File | Holds | Written by |
 //! |---|---|---|
 //! | `settings.toml` | console behaviour | [`super::settings`] |
+//! | `widgets.toml` | which widgets can be placed | [`super::widget::kind`] |
 //! | `theme.toml` | colours and the frame | [`super::paint::theme`] |
 //! | `keybindings.toml` | key → action overlay | [`super::input::trie`] |
 //! | `commands.toml` | the operator's words for what a command does | [`super::input::command`] |
@@ -135,6 +136,15 @@ pub fn all(config_dir: &Path) -> Vec<File> {
         //
         // Not a template — it is asserted elsewhere to bind nothing, which is a
         // stronger statement than being commented out.
+        // The WIDGET CATALOGUE — what `alt-d` offers. Not a template: every
+        // other seeded file ships commented out so it pins nothing, but a
+        // commented-out catalogue offers nothing to place at all.
+        File {
+            path: super::widget::kind::path(config_dir),
+            default: super::widget::kind::default_file(),
+            stem: "widgets",
+            template: false,
+        },
         File {
             path: super::input::trie::path(config_dir),
             default: super::input::trie::default_file(),
@@ -237,6 +247,18 @@ mod tests {
         assert_eq!(seeded.bg, built_in.bg);
         assert_eq!(seeded.border_type, built_in.border_type);
         assert_eq!(seeded.borders, built_in.borders);
+
+        // The WIDGET CATALOGUE is the one seeded file that is not a template,
+        // so it is also the one where "seeding changes nothing" has to be
+        // checked against the list itself rather than against a parse: what it
+        // writes must be exactly what the console offers with no file at all.
+        let (seeded, said) = super::super::widget::kind::load(dir.path());
+        assert!(said.is_empty(), "the seeded catalogue complained: {said:?}");
+        let (built_in, _) = super::super::widget::kind::load(&dir.path().join("no-such-directory"));
+        assert_eq!(
+            seeded, built_in,
+            "the seeded catalogue is not the built-in one"
+        );
 
         // The keybindings file is an OVERLAY: seeding one that rebound anything
         // would be the scaffold quietly changing the keys.
