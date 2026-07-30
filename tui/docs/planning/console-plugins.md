@@ -1,7 +1,18 @@
 # Console plugins: one bus, one point model, self-describing services
 
-**Status: design.** Nothing here is built. Three questions at the end are open
-on purpose and are marked as such rather than quietly guessed at.
+**Status: BUILT, through §6.** The point model, the wire, the bus, the registry,
+the manager, the generated config UI and the projection of a topic into a view
+all exist — `node::{point,wire,bus,schema,registry,manager}` and
+`console::widget::{feed,form,config}`. What remains design is the rest: §7's
+retry/backoff notes beyond what `manager` implements, and anything below §6 that
+is not named here. Three questions at the end are open on purpose and are marked
+as such rather than quietly guessed at.
+
+Two decisions this document did not settle, made while building and recorded
+where they happen: the config UI reads a node's identity from the registry FILE
+and its answers from a SQLite store (`widget::store`'s `node` table), and the
+views a pane may choose are DERIVED from the manifest by `Schema::views` rather
+than offered as a fixed list.
 
 This supersedes the data-source half of `plugin-framework.md` — the `DataSource`
 trait, the driver-per-kind registry and the cargo features that guard each
