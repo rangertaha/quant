@@ -1074,6 +1074,26 @@ impl Grid {
         self.cursor.min(n.saturating_sub(1))
     }
 
+    /// The first row of the vertical window — ONE definition, so the row a host
+    /// anchors on and the row this grid draws cannot disagree.
+    fn window_top(&self, cursor: usize, n: usize) -> usize {
+        crate::console::paint::ui::window_start(self.top, cursor, self.body_h(), n)
+    }
+
+    /// How far DOWN THE DRAWN BODY the cursor row is — what a host needs to
+    /// hang something off it.
+    ///
+    /// Not [`Grid::cursor_at`], which is the cursor's index in the whole
+    /// filtered list. The two agree only while the pane has not scrolled, and
+    /// the row-action menu was anchored on the index: 30 rows into a 12-row
+    /// pane it was placed 30 lines below the header, off the pane entirely, so
+    /// the menu owned the keyboard with nothing on screen to dismiss.
+    pub fn cursor_screen_row(&self, columns: &[Column], rows: &[GridRow]) -> usize {
+        let vis = self.filtered(columns, rows);
+        let cursor = self.cursor_in(&vis);
+        cursor.saturating_sub(self.window_top(cursor, vis.len()))
+    }
+
     /// Move the COLUMN cursor, and mark the column it lands on.
     ///
     /// Marking is part of moving. `Highlight::Col` is what draws the cursor
@@ -1133,6 +1153,14 @@ impl Grid {
     /// Is a visual range open?
     pub fn is_visual(&self) -> bool {
         self.mode == Mode::Visual
+    }
+
+    /// HALF A SCREENFUL — what `Ctrl-d`/`Ctrl-u` move by, in the widget that
+    /// knows how many rows its pane draws. The console asks for this rather
+    /// than keeping a constant of its own: a page that did not match the
+    /// screenful in front of the operator is not a page.
+    pub fn page(&self) -> usize {
+        (self.body_h() / 2).max(1)
     }
 
     /// Which axis is marked — so a host refusing a row action can say WHY.
@@ -1219,7 +1247,7 @@ impl Grid {
             return false;
         }
         let cursor = self.cursor_in(&vis);
-        let top = crate::console::paint::ui::window_start(self.top, cursor, body_h, vis.len());
+        let top = self.window_top(cursor, vis.len());
         let target = (top + offset).min(vis.len() - 1);
         // Clicking a row MARKS it, even when the cursor was already there: the
         // operator pointed at a row and the grid has to say it heard them —
@@ -1649,7 +1677,7 @@ impl Grid {
         if chord.ctrl && !matches!(chord.code, KeyCode::Char('d') | KeyCode::Char('u')) {
             return GridEvent::Ignored;
         }
-        let page = (self.area_h.saturating_sub(1) / 2).max(1) as usize;
+        let page = self.page();
         // NORMAL-mode Enter opens the action menu — but only when there is
         // something to offer. With no actions configured it falls through to
         // the widget, which is where `Enter` already means something on some
@@ -2190,7 +2218,7 @@ impl Grid {
         self.col = self.col.min(vcols.saturating_sub(1));
         // Follow the cursor if it has just left the window — and no further, so
         // a filter that shortened the list cannot leave the view past its end.
-        self.top = crate::console::paint::ui::window_start(self.top, self.cursor, self.body_h(), n);
+        self.top = self.window_top(self.cursor, n);
         self.last_ncols = columns.len();
     }
 

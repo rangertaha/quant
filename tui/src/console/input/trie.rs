@@ -133,6 +133,15 @@ fn parse_code(key: &str) -> Option<KeyCode> {
         "left" => KeyCode::Left,
         "right" => KeyCode::Right,
         "bs" | "backspace" => KeyCode::Backspace,
+        // THE PAGING AND EDGE KEYS. The grid has answered to all four since it
+        // was written and the keymap could not SPELL them, so `widget` mode had
+        // no page keys at all — a binding for them parsed as `BadKeys` and was
+        // dropped. Both spellings of each, because a keymap file is written by
+        // hand and `pgdn` is what half the world calls it.
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
         f if f.starts_with('f') && f.len() > 1 && f[1..].chars().all(|c| c.is_ascii_digit()) => {
             KeyCode::F(f[1..].parse().ok()?)
         }
@@ -153,6 +162,10 @@ fn code_name(code: KeyCode) -> String {
         KeyCode::Left => "←".into(),
         KeyCode::Right => "→".into(),
         KeyCode::Backspace => "BS".into(),
+        KeyCode::PageDown => "PgDn".into(),
+        KeyCode::PageUp => "PgUp".into(),
+        KeyCode::Home => "Home".into(),
+        KeyCode::End => "End".into(),
         KeyCode::F(n) => format!("F{n}"),
         KeyCode::Char(' ') => "Space".into(),
         KeyCode::Char(c) => c.to_string(),
@@ -1017,6 +1030,14 @@ fn default_bindings() -> Vec<Binding> {
         // the same reason.
         b("widget", "g g", "row-first", "first row"),
         b("widget", "G", "row-last", "last row"),
+        // A SCREENFUL AT A TIME. `Ctrl-d`/`Ctrl-u` are the vim spelling and
+        // `PageDown`/`PageUp` the one every other program uses — the grid has
+        // answered to both since it was written, and the console bound neither,
+        // so inside a widget the page keys did nothing at all.
+        b("widget", "ctrl-d", "row-page-down", "page ↓"),
+        b("widget", "ctrl-u", "row-page-up", "page ↑"),
+        b("widget", "pagedown", "row-page-down", "page ↓"),
+        b("widget", "pageup", "row-page-up", "page ↑"),
         b("widget", "enter", "row-actions", "actions on this row"),
         b("widget", "h", "col-left", "column ←"),
         b("widget", "l", "col-right", "column →"),

@@ -3643,6 +3643,23 @@ impl App {
         self.dirty = true;
     }
 
+    /// Move the row cursor by `by` PAGES — the pane's own height, per page.
+    fn move_page(&mut self, by: isize) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let Some((columns, rows)) = self.grid_input(pane) else {
+            return;
+        };
+        let g = self.grid_for(pane);
+        // THE GRID'S idea of a page, not a constant here. It is the widget that
+        // knows how many rows its pane draws, and a page that did not match the
+        // screenful in front of the operator is not a page.
+        let step = g.page() as isize;
+        g.move_cursor(by.saturating_mul(step), &columns, &rows);
+        self.dirty = true;
+    }
+
     /// A pane's table, as the grid's two inputs.
     #[allow(clippy::type_complexity)]
     fn grid_input(
@@ -5869,6 +5886,11 @@ impl App {
             // implement separately.
             "row-down" => self.move_row(n as isize),
             "row-up" => self.move_row(-(n as isize)),
+            // A PAGE is the pane's own height, which the grid knows because
+            // the walk hands it the area it drew into. `n` pages, so `3^d` is
+            // three screenfuls.
+            "row-page-down" => self.move_page(n as isize),
+            "row-page-up" => self.move_page(-(n as isize)),
             "row-first" => self.move_row(isize::MIN),
             "row-last" => self.move_row(isize::MAX),
             "row-actions" => self.open_row_actions(),
@@ -6220,6 +6242,26 @@ impl App {
         // blocked for exactly as long as this guard lives, and it has no
         // business being held across work that never reads a point.
         drop(feed);
+
+        // **THE GRID THAT HOLDS THE STATE IS THE GRID THAT GETS MEASURED.**
+        //
+        // The walk draws a CLONE of each grid so it can tell it the pane's size
+        // without a mutable borrow, and the measurement died with the clone:
+        // the stored grid — the one every key acts on — had `area_h == 0`
+        // forever, so its `body_h()` was 1. Its vertical window was a one-row
+        // slot the cursor could never leave, and `Ctrl-d`/`PageDown` paged by
+        // exactly one row. Handed over here, from the same walk that drew it,
+        // so the next key resolves against the pane the operator is looking at.
+        for (id, body) in self
+            .leaf_hits
+            .iter()
+            .filter_map(|h| h.body.map(|b| (h.id, b)))
+            .collect::<Vec<_>>()
+        {
+            if let Some((_, g)) = self.grids.get_mut(&id) {
+                g.set_area(body.width, body.height);
+            }
+        }
 
         // --- the which-key drawer, growing upward off the status bar ---------
         // It is up when the spacebar asked for it, and also whenever a key
@@ -14563,6 +14605,92 @@ mod tests {
     ///
     /// `with_form` chooses an offer that declares a param, so the form opens
     /// too — the two owners differ only by that.
+    /// **A menu opened on a SCROLLED pane is drawn on the pane.**
+    ///
+    /// It was anchored on the cursor's index in the filtered list while the
+    /// grid draws that row at `index - top`, so the further an operator
+    /// scrolled the further the menu slid down — past the pane's own bottom
+    /// edge, and then off the screen. What is left is an `Owner::RowMenu`
+    /// holding every bare key with nothing on screen taking them: `Esc` closes
+    /// it, but only if the operator guesses that a menu is open at all.
+    ///
+    /// The other half of the same bug is that the STORED grid never learned its
+    /// pane's height — the walk measures a clone — so its window was one row
+    /// tall and `top` never moved. Both are needed for this to pass.
+    #[test]
+    fn a_row_menu_on_a_scrolled_pane_is_drawn_inside_it() {
+        use crate::node::schema::Schema;
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [{"id": "px", "type": "decimal"}],
+            "actions": [{"id": "probe", "label": "probe"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for i in 0..40 {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"symbol": format!("S{i:02}")},
+                        "fields": {"px": "1"},
+                        "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+        let _ = frame(&mut app, 100, 20);
+        let pane = app.leaf_hits.first().map(|h| h.id).expect("the table pane");
+        app.handle_key(key(KeyCode::Char('i'), false));
+        // To the LAST row — far past the bottom of a 20-line pane.
+        app.handle_key(key(KeyCode::Char('G'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.row_menu.is_some(), "the menu opened");
+        let screen = frame(&mut app, 100, 20);
+        assert!(
+            screen.contains("probe"),
+            "the menu was drawn off the pane:\n{screen}"
+        );
+        // And ON the cursor's row — which is the last DRAWN row, so the list
+        // hangs UPWARD off it (`render_row_menu`'s no-room-below branch). The
+        // tolerance is the box's own height, not slack: what is being asserted
+        // is that the menu is beside the row it acts on.
+        let menu_line = screen
+            .lines()
+            .position(|l| l.contains("probe"))
+            .expect("just asserted");
+        let cursor_line = screen
+            .lines()
+            .position(|l| l.contains("S39"))
+            .expect("the cursor row is on screen");
+        assert!(
+            menu_line.abs_diff(cursor_line) <= 3,
+            "the menu hangs off the cursor row: menu {menu_line}, row {cursor_line}\n{screen}"
+        );
+
+        // AND A PAGE IS A SCREENFUL. This is the half that needs the STORED
+        // grid to know how tall its pane is: measured on a clone and thrown
+        // away, `area_h` stayed 0, `body_h()` was 1, and `Ctrl-d` paged by a
+        // single row — indistinguishable from `j`.
+        app.handle_key(key(KeyCode::Esc, false));
+        app.handle_key(key(KeyCode::Char('g'), false));
+        app.handle_key(key(KeyCode::Char('g'), false));
+        assert_eq!(app.row_cursor(pane), 0, "back at the first row");
+        app.handle_key(key(KeyCode::Char('d'), true));
+        assert!(
+            app.row_cursor(pane) > 1,
+            "`Ctrl-d` paged by {} rows",
+            app.row_cursor(pane)
+        );
+    }
+
     fn open_row_menu_fixture(app: &mut App, with_form: bool) {
         use crate::node::schema::Schema;
         let params = if with_form {

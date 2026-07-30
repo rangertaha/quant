@@ -117,6 +117,18 @@ pub(crate) struct LeafHit {
     pub outer: Rect,
     pub inner: Rect,
     pub id: u64,
+    /// The area the pane's DATA was drawn into, for the panes that draw a grid.
+    ///
+    /// Collected on the walk, like the tab hit boxes above it, because it is
+    /// the walk that knows: the body is the pane's inner rect minus whatever
+    /// chrome this pane happened to draw. The app cannot recompute it without
+    /// keeping a second copy of that arithmetic in step with this one.
+    ///
+    /// The grid the walk measures is a CLONE, so without this the stored grid
+    /// — the one every key acts on — never learned how tall its pane was. Its
+    /// `body_h()` stayed 1: `Ctrl-d` paged by a single row and the vertical
+    /// window was a one-row slot that the cursor always sat at the bottom of.
+    pub body: Option<Rect>,
 }
 
 /// The render walk's shared inputs — theme + data (read) and the widget store +
@@ -334,6 +346,7 @@ fn render_tree_inner(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx:
                 outer: area,
                 inner: area,
                 id: leaf.id(),
+                body: None,
             });
         }
         return;
@@ -535,6 +548,8 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         outer: area,
         inner,
         id: *id,
+        // Filled in below IF this pane draws a grid — see `LeafHit::body`.
+        body: None,
     });
     // THE PANE HAS NO CONTENT YET.
     //
@@ -643,12 +658,24 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                 // **THE GRID RENDERS ITSELF**, including its own header, cursor
                 // bar, filtering and column window. It is handed the area so its
                 // vertical window matches what is on screen.
-                let rows = {
-                    let mut g = grid.clone();
-                    g.set_area(body_area.width, body_area.height);
-                    g.render(&columns, &grid_rows)
-                };
-                let at = grid.cursor_at(&columns, &grid_rows);
+                // MEASURED HERE, WHERE THE BODY IS KNOWN — the stored grid is
+                // given this area before the next key reaches it. See
+                // `LeafHit::body`.
+                if let Some(h) = cx.hits.last_mut().filter(|h| h.id == *id) {
+                    h.body = Some(body_area);
+                }
+                let mut g = grid.clone();
+                g.set_area(body_area.width, body_area.height);
+                let rows = g.render(&columns, &grid_rows);
+                // WHERE THE CURSOR ROW IS DRAWN, not its index in the list. The
+                // two are the same number only until the pane scrolls: anchored
+                // on the index, a menu opened 30 rows into a 12-row pane was
+                // placed 30 lines below the header — off the pane entirely, so
+                // it owned the keyboard with nothing on screen to dismiss.
+                //
+                // Asked of the CLONE, because that is the copy that has just
+                // been told how tall the pane is.
+                let at = g.cursor_screen_row(&columns, &grid_rows);
                 render_rows(f, body_area, &rows, &theme, 0, on_focus);
 
                 // THE ROW MENU, hanging off the cursor row at its RIGHT edge,
