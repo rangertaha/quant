@@ -2064,18 +2064,6 @@ impl Grid {
         }
     }
 
-    /// How many rules this build could READ on a section — the boundary
-    /// between the parsed rules and the ones kept verbatim.
-    fn parsed_len(&self, section: EditSection) -> usize {
-        match section {
-            EditSection::Filter => self.filters.len(),
-            EditSection::Highlight => self.highlights.len(),
-            EditSection::Alert => self.alerts.len(),
-            EditSection::Action => self.actions.len(),
-            EditSection::Column => 0,
-        }
-    }
-
     /// One rule array as it goes back to disk: what the grid understands, then
     /// what it kept without understanding. Writing only the first half is how
     /// an unreadable rule got garbage-collected by an unrelated edit.
@@ -2198,76 +2186,6 @@ impl Grid {
                 None => Err(kind.grammar().to_string()),
             },
         }
-    }
-
-    /// Switch the row at `(section, i)` on or off.
-    ///
-    /// Addressed the way the CONFIG MODAL addresses a row — by the list it is
-    /// in and its index within that list — rather than by the flat `edit_cursor`
-    /// the in-widget editor walks. The two editors show the same lists through
-    /// different windows, so they share the operation and differ only in how
-    /// they name the row.
-    ///
-    /// Only ACTIONS toggle from the modal. A column is toggled in the grid's own
-    /// body, where the operator can see the column they are hiding, and a rule
-    /// is either configured or deleted — there is no "off" for one to be in.
-    pub(crate) fn toggle_at(&mut self, section: EditSection, i: usize) -> bool {
-        match section {
-            EditSection::Action => self.toggle_action(i),
-            EditSection::Column
-            | EditSection::Filter
-            | EditSection::Highlight
-            | EditSection::Alert => false,
-        }
-    }
-
-    /// Delete the row at `(section, i)` — the section-addressed half of
-    /// [`Self::toggle_at`], over the same core the in-widget editor's `d` uses.
-    ///
-    /// A DEFAULT action cannot be deleted here and correctly does nothing:
-    /// `delete_edit_item` guards on this pane's OWN actions, and the merged list
-    /// puts those first, so an index past them is a default that belongs to
-    /// `actions.toml`. Switching it off is what the operator wants and
-    /// [`Self::toggle_at`] is where they get it.
-    pub(crate) fn delete_at(&mut self, section: EditSection, i: usize) -> bool {
-        // A RULE KEPT VERBATIM IS STILL DELETABLE. It is addressed past the
-        // parsed ones (see `rule_values`), and if `d` could not reach it, a
-        // rule this build cannot read could never be taken off the pane it is
-        // on — the operator would press `d` on the row they can see and watch
-        // a different rule disappear.
-        //
-        // ACTIONS are not in this branch: their row index runs over the MERGED
-        // list (this pane's own, then `actions.toml`'s), so an index past the
-        // parsed ones is a default, and `delete_edit_item` already refuses it.
-        if matches!(
-            section,
-            EditSection::Filter | EditSection::Highlight | EditSection::Alert
-        ) {
-            let n = self.parsed_len(section);
-            if i >= n {
-                let key = match section {
-                    EditSection::Filter => "filters",
-                    EditSection::Highlight => "highlights",
-                    _ => "alerts",
-                };
-                let j = i - n;
-                return match self.unparsed.get_mut(key) {
-                    Some(v) if j < v.len() => {
-                        v.remove(j);
-                        true
-                    }
-                    _ => false,
-                };
-            }
-        }
-        let item = match section {
-            EditSection::Filter => EditItem::Filter(i),
-            EditSection::Highlight => EditItem::Highlight(i),
-            EditSection::Alert => EditItem::Alert(i),
-            EditSection::Action => EditItem::Action(i),
-            EditSection::Column => return false,
-        };
-        self.delete_edit_item(Some(&item))
     }
 
     /// Delete the rule at an edit item (columns are not deletable). Returns
@@ -4030,18 +3948,21 @@ mod tests {
         ));
     }
 
-    /// **A rule the grid cannot read is addressed WHERE IT IS DRAWN.**
+    /// **A rule this build cannot read keeps its PLACE, not just its text.**
     ///
-    /// Kept verbatim, an unreadable rule does not appear in the parsed vector
-    /// `delete_at` indexes — but the editor drew the STORED array, where it
-    /// takes a row of its own. On the config below, `d` on the first row
-    /// removed `side eq long` (parsed index 0) while the marker sat on the
-    /// broken rule, and then rewrote the file: the rule the operator tried to
-    /// delete was still there and the one they were using was gone.
+    /// `rule_values` is the one order a section's rules are in: what the grid
+    /// understands, then what it kept verbatim — which is the order
+    /// `config_json` writes back, so a round trip through the console cannot
+    /// silently reorder an operator's rules.
     ///
-    /// One list now — `rule_values` — drawn, counted and deleted from.
+    /// It mattered more when there was an editor: it drew the STORED array
+    /// while `delete_at` indexed the parsed vector, so on the config below `d`
+    /// on the broken rule removed `side eq long` instead. That editor and its
+    /// section-addressed API are gone — a rule is edited by editing the file —
+    /// but the ORDER is still what `config_json` writes, and it is still the
+    /// order the grid's own edit mode addresses.
     #[test]
-    fn an_unreadable_rule_is_deleted_where_it_is_drawn() {
+    fn an_unreadable_rule_keeps_its_place_in_the_order() {
         use serde_json::json;
         let cfg: BTreeMap<String, Value> = [(
             "filters".to_string(),
@@ -4052,29 +3973,19 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let mut g = Grid::from_config(&cfg);
+        let g = Grid::from_config(&cfg);
         // EDIT ORDER: what it understands, then what it kept.
         let drawn = g.rule_values(EditSection::Filter);
-        assert_eq!(drawn.len(), 2, "both rules are on the tab: {drawn:?}");
-        assert_eq!(drawn[0]["col"], "side");
-        assert_eq!(drawn[1]["op"], "nope");
+        assert_eq!(drawn.len(), 2, "both rules are there: {drawn:?}");
+        assert_eq!(drawn[0]["col"], "side", "the parsed one leads");
+        assert_eq!(drawn[1]["op"], "nope", "the unreadable one follows");
 
-        // `d` on row 0 takes the rule drawn on row 0.
-        assert!(g.delete_at(EditSection::Filter, 0));
-        let left = g.rule_values(EditSection::Filter);
-        assert_eq!(left.len(), 1);
-        assert_eq!(
-            left[0]["op"], "nope",
-            "the working rule went and the unreadable one stayed: {left:?}"
-        );
-
-        // And the unreadable one is deletable in its turn — otherwise a rule
-        // this build cannot read could never be taken off the pane.
-        assert!(g.delete_at(EditSection::Filter, 0));
-        assert!(g.rule_values(EditSection::Filter).is_empty());
-        // Gone from the file too, not merely from the parsed half.
+        // And that is exactly what goes back to the file — a config the console
+        // has merely LOADED must round-trip without losing or reordering a rule.
         let out = g.config_json();
-        assert_eq!(out["filters"].as_array().map(Vec::len), Some(0));
+        let back = out["filters"].as_array().expect("filters");
+        assert_eq!(back.len(), 2, "a rule was dropped on the way out: {back:?}");
+        assert_eq!(back, &drawn, "written in a different order than read");
     }
 
     /// A rule the grid cannot read is kept, not quietly deleted.

@@ -1387,32 +1387,16 @@ mod tests {
 
     /// **Config saved to the DB is what the node is started with.**
     ///
-    /// The whole point of a generated config form: an operator answers a param,
-    /// it is stored, and the process receives it. Without this the form is a
-    /// picture of settings that never leave the console.
+    /// The whole point of the config FILE: an operator writes a param into
+    /// `<config>/console/nodes/<name>.toml` and the process receives it.
+    /// Without this the file is a picture of settings that never leave disk.
     ///
     /// The node here echoes its own `config.set` back as a point, so the
     /// assertion is on what the PROCESS received rather than on what the
     /// console believes it sent.
     #[test]
-    fn a_node_is_started_with_the_config_saved_in_the_store() {
-        use crate::console::widget::store::Store;
-
-        let cfg = shared_test_config_dir();
-        let store = Store::open(&cfg).expect("the store opens");
-        store
-            .save_node_config("echo", &serde_json::json!({ "rate": 200, "slug": "abc" }))
-            .expect("saved");
-        assert_eq!(
-            store
-                .node_config("echo")
-                .expect("read")
-                .expect("some")
-                .get("rate")
-                .and_then(|v| v.as_i64()),
-            Some(200),
-            "the store did not keep what it was given"
-        );
+    fn a_node_is_started_with_the_config_in_its_file() {
+        let _cfg = shared_test_config_dir();
 
         // A node that reads its config line and reports what it got. `sed`
         // rather than python so this does not depend on an interpreter.
@@ -1423,17 +1407,16 @@ mod tests {
             echo "{\"event\":\"got\",\"data\":{\"tags\":{\"k\":\"cfg\"},\"fields\":{\"v\":\"$(printf '%s' "$v" | sed 's/\"/@/g')\"},\"time\":1}}"
             while true; do sleep 1; done
         "#;
+        let entry = Entry {
+            kind: Kind::Service,
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            enabled: true,
+            params: toml::toml! { rate = 200 slug = "abc" },
+        };
+        crate::node::registry::save("echo", &entry).expect("registered");
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        let _ = m.start(
-            "echo",
-            &Entry {
-                kind: Kind::Service,
-                command: vec!["sh".into(), "-c".into(), script.into()],
-                enabled: true,
-                params: toml::Table::new(),
-            },
-        );
+        let _ = m.start("echo", &entry);
 
         let seen = eventually(|| {
             bus.lock()
@@ -1459,45 +1442,43 @@ mod tests {
         );
     }
 
+    /// Echoes whatever config it was given as a point, then EXITS — so the
+    /// supervisor restarts it and the next incarnation echoes again. `sed`
+    /// rather than python, so this does not depend on an interpreter.
+    const SCRIPT: &str = r#"
+        echo '{"event":"schema","data":{"measurement":"m","tags":[{"id":"k"}],"fields":[{"id":"v","type":"text"}]}}'
+        read -r line
+        got=$(printf '%s' "$line" | sed 's/.*"v":"\([^"]*\)".*/\1/')
+        echo "{\"event\":\"got\",\"data\":{\"tags\":{\"k\":\"cfg\"},\"fields\":{\"v\":\"$got\"},\"time\":1}}"
+        sleep 0.2
+    "#;
+
     /// **A RESTARTED node picks up config saved since it started.**
     ///
     /// The config was read once at `start` and captured for the life of the
-    /// supervisor, so a setting saved through the generated form reached the
+    /// supervisor, so a param changed after the console started reached the
     /// running process down its stdin and then vanished the moment that process
-    /// restarted: the node ran on the console's startup values forever while
-    /// the form and the database both showed the new ones. A restart is exactly
-    /// when the stored answers matter most, because it is the one path that
-    /// does not go through the live stdin at all.
+    /// restarted — the node ran on the startup values forever while the file
+    /// showed the new ones. A restart is exactly when the saved answers matter
+    /// most, because it is the one path that does not go through stdin at all.
+    ///
+    /// Through the node's own FILE, which is the only source there is now: the
+    /// SQLite store the config form wrote is gone, and a param is changed by
+    /// editing `<config>/console/nodes/<name>.toml`.
     #[test]
     fn a_restarted_node_is_given_the_config_saved_since_it_started() {
-        use crate::console::widget::store::Store;
+        let _cfg = shared_test_config_dir();
+        let entry_with = |v: &str| Entry {
+            kind: Kind::Service,
+            command: vec!["sh".into(), "-c".into(), SCRIPT.into()],
+            enabled: true,
+            params: toml::toml! { v = (v.to_string()) },
+        };
+        crate::node::registry::save("restarter", &entry_with("first")).expect("registered");
 
-        let cfg = shared_test_config_dir();
-        let store = Store::open(&cfg).expect("the store opens");
-        store
-            .save_node_config("restarter", &serde_json::json!({ "v": "first" }))
-            .expect("saved");
-
-        // Echoes whatever config it was given as a point, then EXITS — so the
-        // supervisor restarts it and the next incarnation echoes again.
-        let script = r#"
-            echo '{"event":"schema","data":{"measurement":"m","tags":[{"id":"k"}],"fields":[{"id":"v","type":"text"}]}}'
-            read -r line
-            got=$(printf '%s' "$line" | sed 's/.*"v":"\([^"]*\)".*/\1/')
-            echo "{\"event\":\"got\",\"data\":{\"tags\":{\"k\":\"cfg\"},\"fields\":{\"v\":\"$got\"},\"time\":1}}"
-            sleep 0.2
-        "#;
         let mut m = manager();
         let bus = Arc::clone(m.bus());
-        let _ = m.start(
-            "restarter",
-            &Entry {
-                kind: Kind::Service,
-                command: vec!["sh".into(), "-c".into(), script.into()],
-                enabled: true,
-                params: toml::Table::new(),
-            },
-        );
+        let _ = m.start("restarter", &entry_with("first"));
 
         let value = || {
             bus.lock().ok().and_then(|b| {
@@ -1514,9 +1495,7 @@ mod tests {
         );
 
         // Save a NEW answer while it is running, then wait for a restart.
-        store
-            .save_node_config("restarter", &serde_json::json!({ "v": "second" }))
-            .expect("saved");
+        crate::node::registry::save("restarter", &entry_with("second")).expect("saved");
         let picked_up = eventually(|| value().is_some_and(|v| v.contains("second")));
         m.shutdown();
         assert!(

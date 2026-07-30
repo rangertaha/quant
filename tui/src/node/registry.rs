@@ -83,34 +83,33 @@ impl Entry {
         NodeConfig::from_table(self.params.clone())
     }
 
-    /// The config a node is actually started with: the STORE's answers over
-    /// the registry file's.
+    /// The config a node is actually started with.
     ///
-    /// Two sources, and the order is the point. The file carries what an
-    /// operator typed, copied between machines and put in version control; the
-    /// store carries what they set through the generated form, which is typed
-    /// against a manifest the console only learns at runtime. The store wins
-    /// because it is the more recent and the more checked of the two — and a
-    /// node with no stored config is started from the file exactly as before,
-    /// so nothing that worked stops working.
+    /// **ONE SOURCE: the node's own file.** It used to be two — this file, plus
+    /// a SQLite store the generated config form wrote — with the store winning.
+    /// Two places to answer one question is two answers that drift, and the one
+    /// an operator could read, copy between machines and put in version control
+    /// was the one that lost. The form and the store are both gone; a param is
+    /// changed by editing `<config>/console/nodes/<name>.toml`.
     ///
-    /// A store that will not open is not fatal: the file's values are used and
-    /// the node still runs. A console that refused to start a feed because a
-    /// database was unreadable would be trading the whole job for one of its
-    /// conveniences.
+    /// Kept as a named method rather than folded into [`Entry::config`] because
+    /// the DISTINCTION is still real — what a node is started with, versus what
+    /// its file literally says — and a node manager that reads "effective"
+    /// keeps working the day a second source is genuinely justified.
     pub fn effective_config(&self, name: &str) -> NodeConfig {
-        let stored =
-            crate::console::widget::store::Store::open(&crate::client::paths::config_dir())
-                .ok()
-                .and_then(|s| s.node_config(name).ok().flatten());
-        match stored.as_ref().and_then(|v| v.as_object()) {
-            Some(obj) if !obj.is_empty() => {
-                let mut cfg = self.config();
-                for (k, v) in obj {
-                    cfg.values.insert(k.clone(), v.clone());
-                }
-                cfg
-            }
+        // RE-READ, so a param edited on disk reaches the next incarnation. The
+        // supervisor asks this on every spawn attempt (see `node::manager`),
+        // which is what makes "edit the file, let it restart" the way a setting
+        // is changed now that there is no form to change it with.
+        //
+        // Falls back to THIS entry when the file is absent or unreadable: a
+        // node started from a value that was never written to disk — every test
+        // in the manager, and any future caller that constructs an `Entry` —
+        // must still be started with the config it was handed. A console that
+        // refused to start a feed because a file had been deleted underneath it
+        // would be trading the whole job for one of its conveniences.
+        match load(name) {
+            Ok(Some(fresh)) => fresh.config(),
             _ => self.config(),
         }
     }

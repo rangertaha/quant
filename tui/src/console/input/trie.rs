@@ -856,7 +856,6 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-B", "layout-cols", "cols"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-d", "add", "add widget"),
-        b("normal", "alt-c", "config", "configure pane"),
         // A DATA GRID with no questions asked. `alt-d` opens the picker to
         // choose among kinds; this key already knows which kind it wants, and a
         // grid is the one an operator adds most. Modified, so it is a WINDOW

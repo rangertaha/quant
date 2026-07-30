@@ -53,14 +53,6 @@ const KINDS: &[Kind] = &[
         name: "empty",
         about: "a blank pane, to split or fill later",
     },
-    // The config editor is a WIDGET, placed in a pane like any other. It was a
-    // floating modal with its own input owner, its own draw site and its own
-    // rules for what closed it — a second way to be on screen, which is why it
-    // needed a second way to be dismissed, focused and drawn.
-    Kind {
-        name: "config",
-        about: "configure the widgets this console can place",
-    },
 ];
 
 /// The catalogue, as the picker and the finder read it.
