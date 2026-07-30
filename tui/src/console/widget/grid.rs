@@ -2022,18 +2022,58 @@ impl Grid {
     /// The grid's editable config as JSON, to merge into the widget's persisted
     /// config (preserving other keys like `type`).
     pub(crate) fn config_json(&self) -> Value {
+        use EditSection as S;
         serde_json::json!({
             "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
             "actions_off": self.actions_off.iter().cloned().collect::<Vec<String>>(),
             "columns": self.columns_cfg,
-            "filters": self.with_unparsed("filters", self.filters.iter().map(filter_json)),
-            "highlights": self.with_unparsed("highlights", self.highlights.iter().map(rule_json)),
-            "alerts": self.with_unparsed("alerts", self.alerts.iter().map(alert_json)),
-            "actions": self.with_unparsed(
+            "filters": self.rule_values(S::Filter),
+            "highlights": self.rule_values(S::Highlight),
+            "alerts": self.rule_values(S::Alert),
+            "actions": self.rule_values(S::Action),
+        })
+    }
+
+    /// **The rules on one editable section, IN EDIT ORDER** — what this build
+    /// understands, then what it kept verbatim.
+    ///
+    /// The order [`Self::config_json`] writes, and therefore the order every
+    /// row index in the editor means. An editor that read the STORED array
+    /// instead drew one list and deleted from another: an unreadable rule
+    /// sitting first in the file shifted every parsed rule down by one in the
+    /// list [`Self::delete_at`] addresses, so `d` on the broken rule removed
+    /// the working rule under it and left the broken one on screen.
+    ///
+    /// Anything drawing these rules goes through here rather than reading the
+    /// config, so what is drawn, what the cursor counts and what `d` deletes
+    /// are one list by construction.
+    pub fn rule_values(&self, section: EditSection) -> Vec<Value> {
+        match section {
+            EditSection::Filter => {
+                self.with_unparsed("filters", self.filters.iter().map(filter_json))
+            }
+            EditSection::Highlight => {
+                self.with_unparsed("highlights", self.highlights.iter().map(rule_json))
+            }
+            EditSection::Alert => self.with_unparsed("alerts", self.alerts.iter().map(alert_json)),
+            EditSection::Action => self.with_unparsed(
                 "actions",
                 self.actions.iter().map(super::action::Action::to_value),
             ),
-        })
+            EditSection::Column => Vec::new(),
+        }
+    }
+
+    /// How many rules this build could READ on a section — the boundary
+    /// between the parsed rules and the ones kept verbatim.
+    fn parsed_len(&self, section: EditSection) -> usize {
+        match section {
+            EditSection::Filter => self.filters.len(),
+            EditSection::Highlight => self.highlights.len(),
+            EditSection::Alert => self.alerts.len(),
+            EditSection::Action => self.actions.len(),
+            EditSection::Column => 0,
+        }
     }
 
     /// One rule array as it goes back to disk: what the grid understands, then
@@ -2190,6 +2230,36 @@ impl Grid {
     /// `actions.toml`. Switching it off is what the operator wants and
     /// [`Self::toggle_at`] is where they get it.
     pub(crate) fn delete_at(&mut self, section: EditSection, i: usize) -> bool {
+        // A RULE KEPT VERBATIM IS STILL DELETABLE. It is addressed past the
+        // parsed ones (see `rule_values`), and if `d` could not reach it, a
+        // rule this build cannot read could never be taken off the pane it is
+        // on — the operator would press `d` on the row they can see and watch
+        // a different rule disappear.
+        //
+        // ACTIONS are not in this branch: their row index runs over the MERGED
+        // list (this pane's own, then `actions.toml`'s), so an index past the
+        // parsed ones is a default, and `delete_edit_item` already refuses it.
+        if matches!(
+            section,
+            EditSection::Filter | EditSection::Highlight | EditSection::Alert
+        ) {
+            let n = self.parsed_len(section);
+            if i >= n {
+                let key = match section {
+                    EditSection::Filter => "filters",
+                    EditSection::Highlight => "highlights",
+                    _ => "alerts",
+                };
+                let j = i - n;
+                return match self.unparsed.get_mut(key) {
+                    Some(v) if j < v.len() => {
+                        v.remove(j);
+                        true
+                    }
+                    _ => false,
+                };
+            }
+        }
         let item = match section {
             EditSection::Filter => EditItem::Filter(i),
             EditSection::Highlight => EditItem::Highlight(i),
@@ -3958,6 +4028,53 @@ mod tests {
             g.handle_key(chord_key(KeyCode::Enter), &c, &r),
             GridEvent::ConfigChanged(_)
         ));
+    }
+
+    /// **A rule the grid cannot read is addressed WHERE IT IS DRAWN.**
+    ///
+    /// Kept verbatim, an unreadable rule does not appear in the parsed vector
+    /// `delete_at` indexes — but the editor drew the STORED array, where it
+    /// takes a row of its own. On the config below, `d` on the first row
+    /// removed `side eq long` (parsed index 0) while the marker sat on the
+    /// broken rule, and then rewrote the file: the rule the operator tried to
+    /// delete was still there and the one they were using was gone.
+    ///
+    /// One list now — `rule_values` — drawn, counted and deleted from.
+    #[test]
+    fn an_unreadable_rule_is_deleted_where_it_is_drawn() {
+        use serde_json::json;
+        let cfg: BTreeMap<String, Value> = [(
+            "filters".to_string(),
+            json!([
+                { "col": "state", "op": "nope", "value": "RUN" },
+                { "col": "side", "op": "eq", "value": "long" },
+            ]),
+        )]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+        // EDIT ORDER: what it understands, then what it kept.
+        let drawn = g.rule_values(EditSection::Filter);
+        assert_eq!(drawn.len(), 2, "both rules are on the tab: {drawn:?}");
+        assert_eq!(drawn[0]["col"], "side");
+        assert_eq!(drawn[1]["op"], "nope");
+
+        // `d` on row 0 takes the rule drawn on row 0.
+        assert!(g.delete_at(EditSection::Filter, 0));
+        let left = g.rule_values(EditSection::Filter);
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            left[0]["op"], "nope",
+            "the working rule went and the unreadable one stayed: {left:?}"
+        );
+
+        // And the unreadable one is deletable in its turn — otherwise a rule
+        // this build cannot read could never be taken off the pane.
+        assert!(g.delete_at(EditSection::Filter, 0));
+        assert!(g.rule_values(EditSection::Filter).is_empty());
+        // Gone from the file too, not merely from the parsed half.
+        let out = g.config_json();
+        assert_eq!(out["filters"].as_array().map(Vec::len), Some(0));
     }
 
     /// A rule the grid cannot read is kept, not quietly deleted.

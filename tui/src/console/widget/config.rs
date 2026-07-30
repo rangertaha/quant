@@ -790,7 +790,7 @@ pub fn render(
             body,
             mark_selected(
                 theme,
-                rule_lines(theme, config, "filters", filter_line),
+                rule_lines(theme, config, super::grid::EditSection::Filter, filter_line),
                 super::grid::EditSection::Filter,
                 v.selection,
                 body_live,
@@ -1909,17 +1909,18 @@ fn mark_selected(
 fn rule_lines(
     theme: &Theme,
     config: &Value,
-    key: &str,
+    section: super::grid::EditSection,
     fmt: fn(&Theme, &Value) -> Line<'static>,
 ) -> Vec<Line<'static>> {
     // Configured rules and nothing else. An empty box says "nothing here" more
     // plainly than a line of prose saying so, and the footer already carries the
     // key that adds one.
-    config
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|rs| rs.iter().map(|r| fmt(theme, r)).collect())
-        .unwrap_or_default()
+    //
+    // In EDIT ORDER — see `section_values`.
+    section_values(config, section)
+        .iter()
+        .map(|r| fmt(theme, r))
+        .collect()
 }
 
 /// **The editable rows a tab shows, in drawn order.**
@@ -1943,17 +1944,15 @@ pub fn rows(
     actions: &[(super::action::Action, bool)],
 ) -> Vec<(super::grid::EditSection, usize)> {
     use super::grid::EditSection as S;
-    let count = |key: &str| {
-        config
-            .get(key)
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len)
-    };
+    // COUNTED THE WAY THEY ARE DRAWN AND DELETED — see `section_values`. This
+    // counted the stored array, which includes rules the grid could not parse
+    // and therefore does not address at that index.
+    let count = |section: S| section_values(config, section).len();
     match tab {
-        Tab::Filters => (0..count("filters")).map(|i| (S::Filter, i)).collect(),
-        Tab::Alerts => (0..count("alerts"))
+        Tab::Filters => (0..count(S::Filter)).map(|i| (S::Filter, i)).collect(),
+        Tab::Alerts => (0..count(S::Alert))
             .map(|i| (S::Alert, i))
-            .chain((0..count("highlights")).map(|i| (S::Highlight, i)))
+            .chain((0..count(S::Highlight)).map(|i| (S::Highlight, i)))
             .collect(),
         Tab::Actions => (0..actions.len()).map(|i| (S::Action, i)).collect(),
         // PARAMS rows are not grid rules — they are the node's own settings,
@@ -2018,6 +2017,24 @@ fn action_lines(theme: &Theme, actions: &[(super::action::Action, bool)]) -> Vec
         .collect()
 }
 
+/// **The rules on a section, in the order the editor addresses them.**
+///
+/// Built through a [`Grid`](super::grid::Grid), which is the thing whose
+/// indices `d` acts on. This modal used to draw the STORED array and delete
+/// from the parsed one: a rule this build cannot read sits in `unparsed` and
+/// does not shift the drawn list, so on a config holding one, the row under
+/// the marker and the rule `delete_at` removed were different rules.
+///
+/// Every list on this modal goes through here — the lines, the row count and
+/// the cursor — so there is one answer to "what is row `n`".
+fn section_values(config: &Value, section: super::grid::EditSection) -> Vec<Value> {
+    let map: std::collections::BTreeMap<String, Value> = config
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    super::grid::Grid::from_config(&map).rule_values(section)
+}
+
 /// Column widths shared by the rule lists, so FILTERS and ALERTS line up.
 const FILTER_COLS: [u16; 3] = [14, 4, 16];
 const ALERT_COLS: [u16; 4] = [14, 4, 12, 6];
@@ -2039,32 +2056,27 @@ fn alert_lines(
     selection: Option<(super::grid::EditSection, usize)>,
     live: bool,
 ) -> (Vec<Line<'static>>, Option<usize>) {
-    let rows = |key: &str, fallback: &str| -> Vec<Line<'static>> {
-        config
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|rs| {
-                rs.iter()
-                    .map(|r| {
-                        ui::rule_row(
-                            theme,
-                            &[
-                                r.get("col").and_then(Value::as_str).unwrap_or("?"),
-                                r.get("op").and_then(Value::as_str).unwrap_or("?"),
-                                r.get("value").and_then(Value::as_str).unwrap_or(""),
-                                r.get("severity")
-                                    .or_else(|| r.get("tone"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(fallback),
-                            ],
-                            &ALERT_COLS,
-                            false,
-                            true,
-                        )
-                    })
-                    .collect()
+    let rows = |section: super::grid::EditSection, fallback: &str| -> Vec<Line<'static>> {
+        section_values(config, section)
+            .iter()
+            .map(|r| {
+                ui::rule_row(
+                    theme,
+                    &[
+                        r.get("col").and_then(Value::as_str).unwrap_or("?"),
+                        r.get("op").and_then(Value::as_str).unwrap_or("?"),
+                        r.get("value").and_then(Value::as_str).unwrap_or(""),
+                        r.get("severity")
+                            .or_else(|| r.get("tone"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(fallback),
+                    ],
+                    &ALERT_COLS,
+                    false,
+                    true,
+                )
             })
-            .unwrap_or_default()
+            .collect()
     };
 
     // Two lists on one tab, each marked against its OWN index — the heading and
@@ -2072,14 +2084,14 @@ fn alert_lines(
     // rows would put the marker on the wrong one.
     let mut out = mark_selected(
         theme,
-        rows("alerts", "low"),
+        rows(super::grid::EditSection::Alert, "low"),
         super::grid::EditSection::Alert,
         selection,
         live,
     );
     let highlights = mark_selected(
         theme,
-        rows("highlights", "text"),
+        rows(super::grid::EditSection::Highlight, "text"),
         super::grid::EditSection::Highlight,
         selection,
         live,
