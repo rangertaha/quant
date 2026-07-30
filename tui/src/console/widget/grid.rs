@@ -767,6 +767,17 @@ pub struct Grid {
     alerts: Vec<Alert>,
     /// This pane's own row actions — see [`super::action`]. Persisted.
     actions: Vec<super::action::Action>,
+    /// What the NODE behind this grid says can be done to a row, from its
+    /// manifest — with `params`, which is what turns an offer into a form.
+    ///
+    /// The grid owns these for the same reason it owns the filters: it is the
+    /// view over the table, and "what can be done to the row under the cursor"
+    /// is a property of that view. They were derived at the menu's call site
+    /// instead, which meant the ACTIONS tab could not see them and an operator
+    /// could not switch one off.
+    node_actions: Vec<crate::node::schema::ActionSpec>,
+    /// Which node declared them, so an offer can say where it came from.
+    node: Option<String>,
     /// The file's defaults, pushed in by the host every frame and NEVER
     /// persisted: they belong to `actions.toml`, not to this pane. Kept
     /// separate from `actions` for exactly that reason — merging them into the
@@ -849,6 +860,8 @@ impl Grid {
         Grid {
             actions,
             actions_off,
+            node_actions: Vec::new(),
+            node: None,
             default_actions: Vec::new(),
             mode: Mode::Normal,
             cursor: 0,
@@ -1189,6 +1202,30 @@ impl Grid {
 
     /// Everything `Enter` will offer here: this pane's, then the defaults it
     /// did not name.
+    /// Tell the grid what its node declares.
+    pub fn set_node_actions(&mut self, node: &str, specs: Vec<crate::node::schema::ActionSpec>) {
+        self.node = Some(node.to_string());
+        self.node_actions = specs;
+    }
+
+    /// **Everything on offer for the row under the cursor.**
+    ///
+    /// The node's own verbs first — they are the ones specific to what the
+    /// operator is looking at — then the console-wide ones, merged by id with
+    /// the node's winning. Anything switched off in the ACTIONS tab is left
+    /// out, which is the point of the grid owning this: an offer the operator
+    /// has turned off should not be on the menu, and while these were derived
+    /// at the call site the tab could not see them to turn them off at all.
+    pub fn row_offers(&self) -> Vec<super::action::Offer> {
+        let mut out = super::action::offers(
+            self.node.as_deref(),
+            &self.node_actions,
+            &super::action::merge(&self.actions, &self.default_actions),
+        );
+        out.retain(|o| !self.actions_off.contains(&o.id));
+        out
+    }
+
     pub fn menu_actions(&self) -> Vec<super::action::Action> {
         let mut all = super::action::merge(&self.actions, &self.default_actions);
         all.retain(|a| !self.actions_off.contains(&a.id));
@@ -2419,6 +2456,69 @@ fn parse_rule(v: &Value) -> Option<Rule> {
 
 #[cfg(test)]
 mod tests {
+
+    /// **The grid owns what can be done to a row, node actions included.**
+    ///
+    /// They used to be derived at the menu's call site from the bus and the
+    /// pane config, which meant the ACTIONS tab could not see them: an operator
+    /// could not switch off a verb their feed offered, because as far as the
+    /// tab was concerned it did not exist. The grid is the view over the table
+    /// and "what can be done to the row under the cursor" is part of that view.
+    #[test]
+    fn a_node_action_is_offered_and_can_be_switched_off_like_any_other() {
+        use crate::node::schema::ActionSpec;
+
+        let mut g = Grid::from_config(&std::collections::BTreeMap::new());
+        g.set_default_actions(&[super::super::action::Action {
+            id: "copy".into(),
+            label: Some("Copy".into()),
+            event: None,
+        }]);
+        let declared: Vec<ActionSpec> = serde_json::from_value(serde_json::json!([
+            { "id": "pause", "label": "Pause" },
+            { "id": "rate", "label": "Rate",
+              "params": [{ "id": "n", "type": "integer" }] },
+        ]))
+        .expect("well-formed actions");
+        g.set_node_actions("gen", declared);
+
+        let offers = g.row_offers();
+        let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["pause", "rate", "copy"],
+            "the node's verbs lead, then the console-wide ones"
+        );
+        assert_eq!(
+            offers[0].node.as_deref(),
+            Some("gen"),
+            "an offer says which node declared it"
+        );
+        assert!(
+            offers[1].params.len() == 1,
+            "and carries the params that make it a form"
+        );
+        assert_eq!(
+            offers[2].node, None,
+            "a console-wide offer belongs to no node"
+        );
+
+        // SWITCHED OFF in the ACTIONS tab — the thing that was impossible while
+        // node actions were derived somewhere the tab could not reach.
+        let mut off = Grid::from_config(
+            &[("actions_off".to_string(), serde_json::json!(["pause"]))]
+                .into_iter()
+                .collect(),
+        );
+        off.set_node_actions("gen", g.node_actions.clone());
+        let offered = off.row_offers();
+        let ids: Vec<&str> = offered.iter().map(|o| o.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"pause"),
+            "a node action switched off is still on the menu: {ids:?}"
+        );
+        assert!(ids.contains(&"rate"), "and the rest are untouched: {ids:?}");
+    }
     use super::*;
     use std::collections::BTreeMap;
 

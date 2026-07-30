@@ -30,6 +30,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::node::schema::{ActionSpec, ParamSpec};
+
 /// One offer on the Enter menu.
 ///
 /// `deny_unknown_fields`, like every other config struct in this layer. Without
@@ -307,4 +309,79 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("twice"), "{problems:?}");
     }
+}
+
+/// One entry on the menu, wherever it came from.
+///
+/// The two sources are flattened into this on the way in, so the menu, the form
+/// and the caller all see one shape. A menu that branched on where an offer came
+/// from would grow that branch in three places.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub id: String,
+    pub label: String,
+    /// The event emitted when it is chosen.
+    pub event: String,
+    /// What the form asks for. Empty means there is no form.
+    pub params: Vec<ParamSpec>,
+    /// Ask first. A destructive action has to say so — a default of "confirm
+    /// everything" trains an operator to dismiss prompts.
+    pub confirm: bool,
+    /// The node whose manifest declared it, if one did. `None` for an offer out
+    /// of `actions.toml`, which belongs to no node.
+    pub node: Option<String>,
+}
+
+impl Offer {
+    fn from_spec(node: &str, a: &ActionSpec) -> Offer {
+        Offer {
+            id: a.id.clone(),
+            label: if a.label.trim().is_empty() {
+                a.id.clone()
+            } else {
+                a.label.clone()
+            },
+            event: a.id.clone(),
+            params: a.params.clone(),
+            confirm: a.confirm,
+            node: Some(node.to_string()),
+        }
+    }
+
+    fn from_action(a: &Action) -> Offer {
+        Offer {
+            id: a.id.clone(),
+            label: a.label().to_string(),
+            event: a.event().to_string(),
+            params: Vec::new(),
+            confirm: false,
+            node: None,
+        }
+    }
+
+    /// What the menu draws to the right of the label — where this came from, so
+    /// an operator can tell a feed's own verb from a console-wide one.
+    pub fn detail(&self) -> String {
+        match &self.node {
+            Some(n) => n.clone(),
+            None => String::new(),
+        }
+    }
+}
+
+/// Everything on offer for a row: the node's own actions, then the console's.
+pub fn offers(node: Option<&str>, declared: &[ActionSpec], own: &[Action]) -> Vec<Offer> {
+    let mut out: Vec<Offer> = match node {
+        Some(n) => declared.iter().map(|a| Offer::from_spec(n, a)).collect(),
+        None => Vec::new(),
+    };
+    // By ID, the same rule `action::merge` follows: a console-wide offer whose
+    // id a node has already claimed is not shown twice, and the node's wins
+    // because it is the one that knows what it does here.
+    for a in own {
+        if !out.iter().any(|o| o.id == a.id) {
+            out.push(Offer::from_action(a));
+        }
+    }
+    out
 }

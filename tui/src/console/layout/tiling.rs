@@ -2588,6 +2588,12 @@ impl App {
             if let Some((_, prev)) = self.grids.get(&pane) {
                 fresh.adopt_interaction(prev);
             }
+            // WHAT THE NODE DECLARES, off the manifest the bus is holding. The
+            // grid cannot read the bus and should not — it is a view over a
+            // table, and this is the app handing it the other half.
+            if let Some((node, specs)) = self.node_actions_for(pane) {
+                fresh.set_node_actions(&node, specs);
+            }
             self.grids.insert(pane, (config, fresh));
         }
         &mut self
@@ -2595,6 +2601,20 @@ impl App {
             .get_mut(&pane)
             .expect("just inserted if it was missing")
             .1
+    }
+
+    /// The node behind a pane, and the actions its manifest declares.
+    fn node_actions_for(
+        &self,
+        pane: u64,
+    ) -> Option<(String, Vec<crate::node::schema::ActionSpec>)> {
+        use super::super::widget::feed;
+        let (_, config) = self.pane_config(pane);
+        let bus = self.bus.lock().ok()?;
+        let topic = feed::bind(&bus, &config).topic()?.to_string();
+        let node = topic.split_once('.').map(|(n, _)| n.to_string())?;
+        let specs = bus.topic(&topic).map(|t| t.schema.actions.clone())?;
+        Some((node, specs))
     }
 
     /// Build or refresh the view for every pane that draws a feed.
@@ -3407,32 +3427,13 @@ impl App {
     /// Drop the action menu on the row the cursor is on.
     fn open_row_menu_for(&mut self, pane: u64, row_key: String) {
         use super::super::widget::rowmenu;
-        let (_, config) = self.pane_config(pane);
-        // What the NODE declares, off the manifest the bus is holding — the
-        // actions specific to the feed the operator is looking at.
-        let (node, declared) = {
-            let bus = self.bus.lock().ok();
-            match bus.as_deref() {
-                Some(b) => match super::super::widget::feed::bind(b, &config).topic() {
-                    Some(t) => {
-                        let node = t.split_once('.').map(|(n, _)| n.to_string());
-                        let acts = b
-                            .topic(t)
-                            .map(|top| top.schema.actions.clone())
-                            .unwrap_or_default();
-                        (node, acts)
-                    }
-                    None => (None, Vec::new()),
-                },
-                None => (None, Vec::new()),
-            }
-        };
-        let own = self
-            .pane_actions(pane)
-            .into_iter()
-            .map(|(a, _)| a)
-            .collect::<Vec<_>>();
-        let offers = rowmenu::offers(node.as_deref(), &declared, &own);
+        // **ASK THE GRID.** It is the view over this table and it owns what can
+        // be done to a row: the node's declared verbs, the console-wide ones,
+        // merged by id, minus anything switched off in the ACTIONS tab. This
+        // used to be re-derived here from the bus and the pane config, which is
+        // why the tab could not see a node's actions and an operator could not
+        // turn one off.
+        let offers = self.grid_for(pane).row_offers();
         if offers.is_empty() {
             // Said rather than silent: an Enter that opens nothing reads as a
             // broken key, not as a row with nothing to do to it.

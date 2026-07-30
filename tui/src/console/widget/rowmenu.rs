@@ -32,86 +32,8 @@
 use serde_json::Value;
 
 use super::super::paint::ui::{FocusList, Menu, Picked, Select, TextInput};
-use crate::node::schema::{ActionSpec, ParamSpec, ParamType};
-
-/// One entry on the menu, wherever it came from.
-///
-/// The two sources are flattened into this on the way in, so the menu, the form
-/// and the caller all see one shape. A menu that branched on where an offer came
-/// from would grow that branch in three places.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Offer {
-    pub id: String,
-    pub label: String,
-    /// The event emitted when it is chosen.
-    pub event: String,
-    /// What the form asks for. Empty means there is no form.
-    pub params: Vec<ParamSpec>,
-    /// Ask first. A destructive action has to say so — a default of "confirm
-    /// everything" trains an operator to dismiss prompts.
-    pub confirm: bool,
-    /// The node whose manifest declared it, if one did. `None` for an offer out
-    /// of `actions.toml`, which belongs to no node.
-    pub node: Option<String>,
-}
-
-impl Offer {
-    fn from_spec(node: &str, a: &ActionSpec) -> Offer {
-        Offer {
-            id: a.id.clone(),
-            label: if a.label.trim().is_empty() {
-                a.id.clone()
-            } else {
-                a.label.clone()
-            },
-            event: a.id.clone(),
-            params: a.params.clone(),
-            confirm: a.confirm,
-            node: Some(node.to_string()),
-        }
-    }
-
-    fn from_action(a: &super::action::Action) -> Offer {
-        Offer {
-            id: a.id.clone(),
-            label: a.label().to_string(),
-            event: a.event().to_string(),
-            params: Vec::new(),
-            confirm: false,
-            node: None,
-        }
-    }
-
-    /// What the menu draws to the right of the label — where this came from, so
-    /// an operator can tell a feed's own verb from a console-wide one.
-    pub fn detail(&self) -> String {
-        match &self.node {
-            Some(n) => n.clone(),
-            None => String::new(),
-        }
-    }
-}
-
-/// Everything on offer for a row: the node's own actions, then the console's.
-pub fn offers(
-    node: Option<&str>,
-    declared: &[ActionSpec],
-    own: &[super::action::Action],
-) -> Vec<Offer> {
-    let mut out: Vec<Offer> = match node {
-        Some(n) => declared.iter().map(|a| Offer::from_spec(n, a)).collect(),
-        None => Vec::new(),
-    };
-    // By ID, the same rule `action::merge` follows: a console-wide offer whose
-    // id a node has already claimed is not shown twice, and the node's wins
-    // because it is the one that knows what it does here.
-    for a in own {
-        if !out.iter().any(|o| o.id == a.id) {
-            out.push(Offer::from_action(a));
-        }
-    }
-    out
-}
+use super::action::Offer;
+use crate::node::schema::{ParamSpec, ParamType};
 
 /// How one param is being answered.
 ///
@@ -439,7 +361,9 @@ impl RowMenu {
 
 #[cfg(test)]
 mod tests {
+    use super::super::action::offers;
     use super::*;
+    use crate::node::schema::ActionSpec;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn key(c: KeyCode) -> KeyEvent {
@@ -624,12 +548,12 @@ mod tests {
             serde_json::from_value(serde_json::json!([{"id": "open", "label": "Open in feed"}]))
                 .expect("actions");
         let own = vec![
-            super::super::action::Action {
+            crate::console::widget::action::Action {
                 id: "open".into(),
                 label: Some("Open".into()),
                 event: None,
             },
-            super::super::action::Action {
+            crate::console::widget::action::Action {
                 id: "copy".into(),
                 label: Some("Copy".into()),
                 event: None,
@@ -646,7 +570,7 @@ mod tests {
     /// With no node, only the console-wide offers are on the menu.
     #[test]
     fn a_pane_with_no_node_still_offers_the_console_wide_actions() {
-        let own = vec![super::super::action::Action {
+        let own = vec![crate::console::widget::action::Action {
             id: "copy".into(),
             label: None,
             event: None,
