@@ -31,106 +31,10 @@
 
 use serde_json::Value;
 
-use super::super::paint::ui::{FocusList, Menu, Picked, Select, TextInput};
+use super::super::paint::ui::{FocusList, Menu, Picked};
 use super::action::Offer;
-use crate::node::schema::{ParamSpec, ParamType};
-
-/// How one param is being answered.
-///
-/// Three shapes, not twelve. The declared [`ParamType`]s collapse to "type
-/// something", "pick one" and "on or off" — which is what a terminal can
-/// actually offer — and the coercion back to the declared type happens once, on
-/// submit, in [`Field::value`].
-#[derive(Debug, Clone)]
-pub enum Input {
-    Text(TextInput),
-    Choice(Select),
-    Toggle(bool),
-}
-
-/// One row of the form.
-#[derive(Debug, Clone)]
-pub struct Field {
-    pub spec: ParamSpec,
-    pub input: Input,
-}
-
-impl Field {
-    fn new(spec: &ParamSpec) -> Field {
-        let initial = spec
-            .default
-            .as_ref()
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_default();
-        let input = match spec.ty {
-            ParamType::Bool => Input::Toggle(
-                spec.default
-                    .as_ref()
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-            ParamType::Enum => {
-                let at = spec.of.iter().position(|o| *o == initial).unwrap_or(0);
-                Input::Choice(Select::new(spec.of.clone(), at))
-            }
-            _ => Input::Text(TextInput::new(initial)),
-        };
-        Field {
-            spec: spec.clone(),
-            input,
-        }
-    }
-
-    /// What the operator called it.
-    pub fn label(&self) -> &str {
-        self.spec.label.as_deref().unwrap_or(&self.spec.id)
-    }
-
-    /// What is currently in it, as text.
-    pub fn shown(&self) -> String {
-        match &self.input {
-            Input::Text(t) => t.value().to_string(),
-            Input::Choice(s) => s.value().unwrap_or("—").to_string(),
-            Input::Toggle(b) => (if *b { "yes" } else { "no" }).to_string(),
-        }
-    }
-
-    /// The answer, coerced to the DECLARED type.
-    ///
-    /// A number goes as a number and a bool as a bool, because the node declared
-    /// them that way and a node that has to guess whether `"5"` means five is a
-    /// node whose params are strings with extra steps. A number that will not
-    /// parse goes as TEXT rather than as zero — the node refuses it and says
-    /// which field, which is a better answer than silently sending a value the
-    /// operator did not type.
-    pub fn value(&self) -> Value {
-        match &self.input {
-            Input::Toggle(b) => Value::Bool(*b),
-            Input::Choice(s) => Value::String(s.value().unwrap_or_default().to_string()),
-            Input::Text(t) => {
-                let raw = t.value().trim();
-                match self.spec.ty {
-                    ParamType::Integer | ParamType::Duration => raw
-                        .parse::<i64>()
-                        .map(|n| Value::Number(n.into()))
-                        .unwrap_or_else(|_| Value::String(raw.to_string())),
-                    ParamType::Float => {
-                        serde_json::Number::from_f64(raw.parse::<f64>().unwrap_or(f64::NAN))
-                            .map(Value::Number)
-                            .unwrap_or_else(|| Value::String(raw.to_string()))
-                    }
-                    // A DECIMAL stays a string all the way through, which is the
-                    // whole point of the type: a price that has been through a
-                    // float cannot be made exact again.
-                    _ => Value::String(raw.to_string()),
-                }
-            }
-        }
-    }
-}
+use super::form::{Field, Input};
+use crate::node::schema::ParamSpec;
 
 /// The form for one action's params.
 #[derive(Debug, Clone)]

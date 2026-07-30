@@ -302,7 +302,11 @@ impl Manager {
             .spawn({
                 let (name, kind) = (name.to_string(), entry.kind);
                 let argv = entry.command.clone();
-                let config = entry.config().values.clone();
+                // The STORE's answers over the registry file's — see
+                // `Entry::effective_config`. This is what makes the generated
+                // config form mean anything: an operator sets a param, it is
+                // saved, and the node is started with it.
+                let config = entry.effective_config(&name).values.clone();
                 let (bus, status, stop, child) = (
                     Arc::clone(&self.bus),
                     Arc::clone(&status),
@@ -1169,6 +1173,82 @@ mod tests {
                 "{stem} reported the console's own startup line as a problem: {complained:?}"
             );
         }
+    }
+
+    /// **Config saved to the DB is what the node is started with.**
+    ///
+    /// The whole point of a generated config form: an operator answers a param,
+    /// it is stored, and the process receives it. Without this the form is a
+    /// picture of settings that never leave the console.
+    ///
+    /// The node here echoes its own `config.set` back as a point, so the
+    /// assertion is on what the PROCESS received rather than on what the
+    /// console believes it sent.
+    #[test]
+    fn a_node_is_started_with_the_config_saved_in_the_store() {
+        use crate::console::widget::store::Store;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        crate::client::paths::set_config_dir(dir.path().to_path_buf());
+
+        let store = Store::open(dir.path()).expect("the store opens");
+        store
+            .save_node_config("echo", &serde_json::json!({ "rate": 200, "slug": "abc" }))
+            .expect("saved");
+        assert_eq!(
+            store
+                .node_config("echo")
+                .expect("read")
+                .expect("some")
+                .get("rate")
+                .and_then(|v| v.as_i64()),
+            Some(200),
+            "the store did not keep what it was given"
+        );
+
+        // A node that reads its config line and reports what it got. `sed`
+        // rather than python so this does not depend on an interpreter.
+        let script = r#"
+            echo '{"event":"schema","data":{"measurement":"m","tags":[{"id":"k"}],"fields":[{"id":"v","type":"text"}]}}'
+            read -r line
+            v=$(printf '%s' "$line" | tr -d '\n')
+            echo "{\"event\":\"got\",\"data\":{\"tags\":{\"k\":\"cfg\"},\"fields\":{\"v\":\"$(printf '%s' "$v" | sed 's/\"/@/g')\"},\"time\":1}}"
+            while true; do sleep 1; done
+        "#;
+        let mut m = manager();
+        let bus = Arc::clone(m.bus());
+        m.start(
+            "echo",
+            &Entry {
+                kind: Kind::Service,
+                command: vec!["sh".into(), "-c".into(), script.into()],
+                enabled: true,
+                params: toml::Table::new(),
+            },
+        );
+
+        let seen = eventually(|| {
+            bus.lock()
+                .map(|b| b.topic("echo.m").is_some_and(|t| t.series_len() > 0))
+                .unwrap_or(false)
+        });
+        let got = bus
+            .lock()
+            .ok()
+            .and_then(|b| {
+                b.topic("echo.m")?
+                    .latest()
+                    .next()
+                    .and_then(|(_, p)| p.fields.get("v").map(|f| format!("{f:?}")))
+            })
+            .unwrap_or_default();
+        m.shutdown();
+
+        assert!(seen, "the node never reported what it was configured with");
+        assert!(
+            got.contains("rate") && got.contains("200"),
+            "the stored config did not reach the process: {got}"
+        );
     }
 
     /// Backoff grows and then stops growing.

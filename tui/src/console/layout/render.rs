@@ -953,7 +953,7 @@ fn render_action_form(
     form: &super::super::widget::rowmenu::Form,
     live: bool,
 ) {
-    use super::super::widget::rowmenu::Input;
+    use super::super::widget::form::Input;
     let title = menu
         .offers
         .get(form.offer)

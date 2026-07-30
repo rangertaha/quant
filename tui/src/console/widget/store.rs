@@ -135,6 +135,23 @@ impl Store {
                  about   TEXT NOT NULL DEFAULT '',
                  enabled INTEGER NOT NULL DEFAULT 1,
                  config  TEXT NOT NULL DEFAULT '{}'
+             );
+             -- A NODE's stored answers to its own declared params.
+             --
+             -- Separate from `widget` because they are different things: a
+             -- widget is something the console DRAWS, a node is a process it
+             -- RUNS, and the same name can legitimately be both. Sharing one
+             -- table would have made `kind` mean two vocabularies at once.
+             --
+             -- The registry file keeps the identity — what to run, and whether
+             -- it is wanted — because that is what an operator edits, copies
+             -- between machines and version-controls. What lives here is the
+             -- ANSWERS: values typed against a manifest the console only learns
+             -- at runtime, which is exactly the thing a hand-edited TOML cannot
+             -- validate and a database can hold per install.
+             CREATE TABLE IF NOT EXISTS node (
+                 name   TEXT PRIMARY KEY,
+                 config TEXT NOT NULL DEFAULT '{}'
              );",
         )?;
         Ok(Store { conn })
@@ -228,6 +245,50 @@ impl Store {
             rusqlite::params![name, i64::from(on)],
         )?;
         Ok(n > 0)
+    }
+
+    /// A node's stored config, or `None` if it has never been configured.
+    ///
+    /// `None` and `Some({})` are deliberately different: never-configured means
+    /// every declared default applies, and an empty object is an operator who
+    /// cleared it. The manager sends the same line either way, so the node
+    /// cannot tell — but the config UI can, and "unset" and "set to nothing"
+    /// are not the same thing to show someone.
+    pub fn node_config(&self, name: &str) -> rusqlite::Result<Option<Value>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT config FROM node WHERE name = ?1")?;
+        let mut rows = q.query([name])?;
+        match rows.next()? {
+            Some(r) => {
+                let text: String = r.get(0)?;
+                // A row that will not parse is treated as unset rather than
+                // failing the read: the console must still start, and the
+                // alternative is a database one bad write makes unopenable.
+                Ok(Some(
+                    serde_json::from_str(&text)
+                        .unwrap_or_else(|_| Value::Object(Default::default())),
+                ))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Write a node's config, replacing whatever was there.
+    pub fn save_node_config(&self, name: &str, config: &Value) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO node (name, config) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET config = excluded.config",
+            rusqlite::params![name, config.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Every node that has stored config, by name.
+    pub fn nodes(&self) -> rusqlite::Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT name FROM node ORDER BY name")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect()
     }
 
     /// Forget a widget entirely.

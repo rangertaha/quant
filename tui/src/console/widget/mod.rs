@@ -18,6 +18,7 @@ pub mod action;
 pub mod activity;
 pub mod config;
 pub mod feed;
+pub mod form;
 pub mod grid;
 pub mod kind;
 pub mod rowmenu;

@@ -83,6 +83,38 @@ impl Entry {
         NodeConfig::from_table(self.params.clone())
     }
 
+    /// The config a node is actually started with: the STORE's answers over
+    /// the registry file's.
+    ///
+    /// Two sources, and the order is the point. The file carries what an
+    /// operator typed, copied between machines and put in version control; the
+    /// store carries what they set through the generated form, which is typed
+    /// against a manifest the console only learns at runtime. The store wins
+    /// because it is the more recent and the more checked of the two — and a
+    /// node with no stored config is started from the file exactly as before,
+    /// so nothing that worked stops working.
+    ///
+    /// A store that will not open is not fatal: the file's values are used and
+    /// the node still runs. A console that refused to start a feed because a
+    /// database was unreadable would be trading the whole job for one of its
+    /// conveniences.
+    pub fn effective_config(&self, name: &str) -> NodeConfig {
+        let stored =
+            crate::console::widget::store::Store::open(&crate::client::paths::config_dir())
+                .ok()
+                .and_then(|s| s.node_config(name).ok().flatten());
+        match stored.as_ref().and_then(|v| v.as_object()) {
+            Some(obj) if !obj.is_empty() => {
+                let mut cfg = self.config();
+                for (k, v) in obj {
+                    cfg.values.insert(k.clone(), v.clone());
+                }
+                cfg
+            }
+            _ => self.config(),
+        }
+    }
+
     /// A one-line summary for `list`.
     pub fn summary(&self, name: &str) -> String {
         format!(
