@@ -1879,7 +1879,8 @@ impl App {
                     K::Up if n > 0 => c.picker.sel = (c.picker.sel + n - 1) % n,
                     K::Enter => {
                         let sel = c.picker.sel;
-                        self.config_pick_option(sel);
+                        let what = c.picker.what;
+                        self.config_pick_option(sel, what);
                     }
                     _ => {}
                 }
@@ -2866,6 +2867,62 @@ impl App {
         (params, values)
     }
 
+    /// Offer the visualizations this pane's node supports.
+    fn open_view_picker(&mut self) {
+        use super::super::widget::config::Pick;
+        let Some(target) = self.config_target() else {
+            return;
+        };
+        let (_, config) = self.pane_config(target);
+        let Some(node) = super::super::widget::feed::node_of(&config) else {
+            self.say("choose a node first", Severity::Info);
+            return;
+        };
+        let views: Vec<(String, String)> = self
+            .bus
+            .lock()
+            .ok()
+            .and_then(|b| {
+                let prefix = format!("{node}.");
+                b.topics()
+                    .find(|(t, _)| t.starts_with(&prefix))
+                    .map(|(_, t)| t.schema.views())
+            })
+            .unwrap_or_default()
+            .into_iter()
+            // MARKED, not hidden. What the node supports and what this build can
+            // draw are different facts, and an operator choosing between them
+            // deserves both — a list silently missing five entries reads as a
+            // node that supports one view.
+            .map(|v| {
+                (
+                    v.as_str().to_string(),
+                    if v.is_drawn() {
+                        String::new()
+                    } else {
+                        "not drawn yet".into()
+                    },
+                )
+            })
+            .collect();
+        if views.is_empty() {
+            self.say(
+                format!("{node} has not declared a schema yet"),
+                Severity::Info,
+            );
+            return;
+        }
+        if let Some(c) = self.focused_config_mut() {
+            c.picker.options = views.iter().map(|(n, _)| n.clone()).collect();
+            c.picker.details = views.iter().map(|(_, d)| d.clone()).collect();
+            c.picker.what = Pick::View;
+            c.picker.open = true;
+            c.picker.sel = 0;
+            c.picker.top = 0;
+        }
+        self.dirty = true;
+    }
+
     /// Is a param being typed into?
     fn config_editing_param(&self) -> bool {
         self.focused_config().is_some_and(|c| c.editing.is_some())
@@ -3291,6 +3348,15 @@ impl App {
                 self.config_step_interval(-1);
                 true
             }
+            // `v` on SOURCE drops the VISUALIZATION list down.
+            //
+            // What is OFFERED is the node's own answer: `Schema::views` derives
+            // it from the declared shape, so a feed of text is not offered a
+            // gauge. A fixed `table/bar/line` menu would be.
+            K::Char('v') if c.tab == Tab::Source => {
+                self.open_view_picker();
+                true
+            }
             // Enter on PARAMS opens the field for the row under the cursor.
             K::Enter if c.tab == Tab::Params => {
                 self.edit_param();
@@ -3374,14 +3440,22 @@ impl App {
     /// An index past the end shuts the list and writes nothing, rather than
     /// panicking on a stale hit map — the options can change between the frame
     /// a click was aimed at and the frame it arrives in.
-    fn config_pick_option(&mut self, i: usize) {
+    fn config_pick_option(&mut self, i: usize, what: super::super::widget::config::Pick) {
         let Some(c) = self.focused_config_mut() else {
             return;
         };
         let picked = c.picker.options.get(i).cloned();
         c.picker.open = false;
         if let Some(v) = picked {
-            self.set_config_key("node", serde_json::Value::String(v));
+            // WHICH KEY depends on what the list was choosing. One picker
+            // serves both, and a dropdown that could not say which it was would
+            // write a node name into `view` the first time the tab changed
+            // under an open list.
+            let key = match what {
+                super::super::widget::config::Pick::Source => "node",
+                super::super::widget::config::Pick::View => "view",
+            };
+            self.set_config_key(key, serde_json::Value::String(v));
         }
         self.dirty = true;
     }
@@ -5118,7 +5192,17 @@ impl App {
         // the keyboard rather than the one under the pointer.
         self.focus_pane(pane);
         match what {
-            Hit::Option(i) => self.config_pick_option(i),
+            // The CLICK path asks the same question the key path does: what is
+            // this list choosing? Reading it off the picker rather than
+            // assuming `node` is what keeps a click and a keypress writing the
+            // same key.
+            Hit::Option(i) => {
+                let what = self
+                    .focused_config()
+                    .map(|c| c.picker.what)
+                    .unwrap_or_default();
+                self.config_pick_option(i, what);
+            }
             Hit::Tab(t) => self.config_set_tab(t),
             Hit::Button(b) => self.config_button(b),
             // A TOGGLE, which is what the drawn caret promises: `▾` says the
@@ -11498,6 +11582,85 @@ mod tests {
             app.configs.get(&pane).map(|c| c.scroll),
             Some(40),
             "a frame that could not draw threw the operator's position away"
+        );
+    }
+
+    /// **The visualization list offers what the NODE declares, and marks what
+    /// this build cannot draw.**
+    ///
+    /// Both halves matter. A fixed `table/bar/line` menu would offer a gauge to
+    /// a feed with six numeric fields and a heatmap to one with no tags —
+    /// `Schema::views` already answers that from the declared shape. And the
+    /// console draws only the grid so far, so a list that quietly omitted the
+    /// rest would read as a node supporting one view, while a list that offered
+    /// them unmarked would be six controls that lie.
+    #[test]
+    fn the_visualization_list_is_the_nodes_own_and_says_what_is_undrawn() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        // Two tags and several numbers, so this node declares a heatmap but NOT
+        // a gauge — the derivation is the point.
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "a"}, {"id": "b"}],
+            "fields": [{"id": "x", "type": "integer"}, {"id": "y", "type": "integer"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("viz", schema).expect("declared");
+        }
+        let _ = frame(&mut app, 140, 24);
+        let subject = app.focused_pane().map(Tile::id).expect("a pane");
+        app.set_leaf_config(subject, &serde_json::json!({ "node": "viz" }));
+        app.do_action("config", None);
+
+        app.handle_key(key(KeyCode::Char('v'), false));
+        let offered: Vec<String> = app
+            .configs
+            .values()
+            .next()
+            .map(|c| c.picker.options.clone())
+            .unwrap_or_default();
+        assert!(
+            offered.contains(&"heatmap".to_string()),
+            "two tags and a number declare a heatmap: {offered:?}"
+        );
+        assert!(
+            !offered.contains(&"gauge".to_string()),
+            "a gauge wants exactly one number, and this node has two: {offered:?}"
+        );
+
+        let f = frame(&mut app, 140, 24);
+        assert!(
+            f.contains("not drawn yet"),
+            "an unbuilt view is offered without saying so:\n{f}"
+        );
+
+        // Choosing writes `view`, NOT `node` — one picker serves both lists.
+        let at = offered
+            .iter()
+            .position(|v| v == "bars")
+            .expect("bars is declared");
+        for _ in 0..at {
+            app.handle_key(key(KeyCode::Down, false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        let cfg = app.pane_config(subject).1;
+        assert_eq!(
+            cfg.get("view").and_then(|v| v.as_str()),
+            Some("bars"),
+            "the choice did not reach `view`: {cfg}"
+        );
+        assert_eq!(
+            cfg.get("node").and_then(|v| v.as_str()),
+            Some("viz"),
+            "and it must not have overwritten the node: {cfg}"
         );
     }
 

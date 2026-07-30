@@ -246,6 +246,13 @@ impl super::super::paint::ui::Windowed for Picker {
 pub enum Pick {
     #[default]
     Source,
+    /// Which VISUALIZATION this pane draws.
+    ///
+    /// One picker serves both, so what it is choosing has to be stated: the two
+    /// lists look identical on screen and write different keys, and a dropdown
+    /// that could not say which it was would write the node name into `view`
+    /// the first time the tab changed under an open list.
+    View,
 }
 
 /// The footer's height — the status line, one row. The buttons used to stack
@@ -849,7 +856,7 @@ pub fn render(
         Tab::Source => Some(field),
         _ => None,
     };
-    if picker.open && tab == Tab::Source && picker.what == Pick::Source {
+    if picker.open && tab == Tab::Source && matches!(picker.what, Pick::Source | Pick::View) {
         // Full body width, not the field's: a narrower list leaves the rule and
         // the query text showing beside it, which reads as corruption rather
         // than as a menu floating over content.
@@ -1778,6 +1785,7 @@ pub const KEYMAP: KeyTable = &[
     ("↑ ↓", "move within whichever has the keyboard"),
     ("j k", "move the cursor in the body, from either side"),
     ("Enter", "open the data-source list (SOURCE)"),
+    ("v", "choose the visualization (SOURCE)"),
     // The ACTIONS list is the second place space means "switch this", after
     // the columns list — one gesture, two lists.
     ("Space", "switch a column or an action on/off"),
@@ -1809,7 +1817,11 @@ pub fn tab_keys(tab: Tab) -> KeyTable {
         // Terser than the other tabs' because the RUN button sits to its left
         // and takes columns from it. The button carries the affordance; this
         // carries the key, which a button cannot say.
-        Tab::Source => &[("Enter", "data source"), ("j k", "move")],
+        Tab::Source => &[
+            ("Enter", "data source"),
+            ("v", "visualization"),
+            ("j k", "move"),
+        ],
         Tab::Filters | Tab::Alerts => &[("j k", "move"), ("d", "delete")],
         // Every key here is answered by the generated form, not by this file.
         // `j k` only. Editing a param is not built yet, and a status row that
