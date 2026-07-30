@@ -6121,8 +6121,17 @@ impl App {
         // operator never selected. Move focus out of a selection and the double
         // frame followed you to your new pane's parent, which also happens to be
         // where the next `:theme` would write.
+        //
+        // Resolved through `focused_layer`, not `self.tree`: a container
+        // selected inside a FLOAT lives outside the tiling tree, so searching
+        // the tree found the fallback container, the identity filter rejected
+        // it, and the frame was drawn nowhere — while `level()` still returned
+        // `container` and bare `h/j/k/l` still moved the selection. That is a
+        // mode with nothing on screen to say it is on, which is the exact thing
+        // `Ctx::selected` exists to prevent. `alt-space` on a selected
+        // container reaches it in one keystroke.
         let selected = self
-            .tree
+            .focused_layer()
             .container_at(self.selected)
             .map(Tile::id)
             .filter(|id| Some(*id) == self.selected);
@@ -10367,6 +10376,46 @@ mod tests {
         assert!(
             !stale.contains('╔') && !stale.contains('║'),
             "and nothing is framed: {stale}"
+        );
+    }
+
+    /// **A container selected inside a FLOAT is still drawn selected.**
+    ///
+    /// `alt-space` floats the selection, and the selection survives the move —
+    /// `level()` still returns `container`, so bare `h/j/k/l` still move it and
+    /// `v/b/w/s/e` still rewrite that container's layout. The frame was
+    /// resolved against the tiling tree alone, so the moment the container left
+    /// it the double border vanished: a mode still live, with nothing on screen
+    /// saying so.
+    #[test]
+    fn a_container_selected_inside_a_float_is_still_framed() {
+        let inner = Tile::split(
+            SplitLayout::Rows,
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
+        );
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
+        app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
+        app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
+        assert!(
+            app.selected.is_some(),
+            "the fixture did not select a container"
+        );
+        let live = frame(&mut app, 100, 20);
+        assert!(live.contains('╔') || live.contains('║'), "framed: {live}");
+
+        // FLOAT IT. The selection comes with it — `level()` says so.
+        app.handle_key(alt(KeyCode::Char(' ')));
+        assert_eq!(app.floats.len(), 1, "it floated");
+        assert!(app.selected.is_some(), "and is still the selection");
+        assert_eq!(app.level(), "container", "the level is still live");
+        let floated = frame(&mut app, 100, 20);
+        assert!(
+            floated.contains('╔') || floated.contains('║'),
+            "the selection frame vanished when it floated: {floated}"
         );
     }
 
