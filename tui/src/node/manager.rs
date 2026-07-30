@@ -302,11 +302,10 @@ impl Manager {
             .spawn({
                 let (name, kind) = (name.to_string(), entry.kind);
                 let argv = entry.command.clone();
-                // The STORE's answers over the registry file's — see
-                // `Entry::effective_config`. This is what makes the generated
-                // config form mean anything: an operator sets a param, it is
-                // saved, and the node is started with it.
-                let config = entry.effective_config(&name).values.clone();
+                // The ENTRY, not a snapshot of its config. See `supervise`: the
+                // answers are re-read on every spawn, so a setting saved while
+                // the node is running reaches its next incarnation.
+                let entry = entry.clone();
                 let (bus, status, stop, child) = (
                     Arc::clone(&self.bus),
                     Arc::clone(&status),
@@ -316,7 +315,7 @@ impl Manager {
                 let inboxes = self.inboxes.clone();
                 move || {
                     supervise(
-                        &name, kind, &argv, &config, &bus, &status, &stop, &child, &inboxes,
+                        &name, kind, &argv, &entry, &bus, &status, &stop, &child, &inboxes,
                     )
                 }
             })
@@ -405,7 +404,7 @@ fn supervise(
     name: &str,
     kind: Kind,
     argv: &[String],
-    config: &std::collections::BTreeMap<String, serde_json::Value>,
+    entry: &Entry,
     bus: &Arc<Mutex<Bus>>,
     status: &Arc<Mutex<Status>>,
     stop: &Arc<AtomicBool>,
@@ -418,7 +417,15 @@ fn supervise(
         let started = Instant::now();
         set_state(status, State::Starting);
 
-        let spawned = super::validate::spawn_for(argv, config);
+        // **RE-READ ON EVERY SPAWN.** A snapshot taken at `start` meant a
+        // setting saved through the generated form reached the running process
+        // (down its stdin) and then vanished the moment that process restarted
+        // — the node ran on the console's startup values forever while the form
+        // and the database both showed the new ones. A restart is exactly when
+        // the stored answers matter most, because it is the path that does not
+        // go through the live stdin at all.
+        let config = entry.effective_config(name).values.clone();
+        let spawned = super::validate::spawn_for(argv, &config);
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -1259,6 +1266,73 @@ mod tests {
         assert!(
             got.contains("rate") && got.contains("200"),
             "the stored config did not reach the process: {got}"
+        );
+    }
+
+    /// **A RESTARTED node picks up config saved since it started.**
+    ///
+    /// The config was read once at `start` and captured for the life of the
+    /// supervisor, so a setting saved through the generated form reached the
+    /// running process down its stdin and then vanished the moment that process
+    /// restarted: the node ran on the console's startup values forever while
+    /// the form and the database both showed the new ones. A restart is exactly
+    /// when the stored answers matter most, because it is the one path that
+    /// does not go through the live stdin at all.
+    #[test]
+    fn a_restarted_node_is_given_the_config_saved_since_it_started() {
+        use crate::console::widget::store::Store;
+
+        let cfg = shared_test_config_dir();
+        let store = Store::open(&cfg).expect("the store opens");
+        store
+            .save_node_config("restarter", &serde_json::json!({ "v": "first" }))
+            .expect("saved");
+
+        // Echoes whatever config it was given as a point, then EXITS — so the
+        // supervisor restarts it and the next incarnation echoes again.
+        let script = r#"
+            echo '{"event":"schema","data":{"measurement":"m","tags":[{"id":"k"}],"fields":[{"id":"v","type":"text"}]}}'
+            read -r line
+            got=$(printf '%s' "$line" | sed 's/.*"v":"\([^"]*\)".*/\1/')
+            echo "{\"event\":\"got\",\"data\":{\"tags\":{\"k\":\"cfg\"},\"fields\":{\"v\":\"$got\"},\"time\":1}}"
+            sleep 0.2
+        "#;
+        let mut m = manager();
+        let bus = Arc::clone(m.bus());
+        m.start(
+            "restarter",
+            &Entry {
+                kind: Kind::Service,
+                command: vec!["sh".into(), "-c".into(), script.into()],
+                enabled: true,
+                params: toml::Table::new(),
+            },
+        );
+
+        let value = || {
+            bus.lock().ok().and_then(|b| {
+                b.topic("restarter.m")?
+                    .latest()
+                    .next()
+                    .and_then(|(_, p)| p.fields.get("v").map(|f| format!("{f:?}")))
+            })
+        };
+        assert!(
+            eventually(|| value().is_some_and(|v| v.contains("first"))),
+            "the first incarnation never reported its config: {:?}",
+            m.statuses()
+        );
+
+        // Save a NEW answer while it is running, then wait for a restart.
+        store
+            .save_node_config("restarter", &serde_json::json!({ "v": "second" }))
+            .expect("saved");
+        let picked_up = eventually(|| value().is_some_and(|v| v.contains("second")));
+        m.shutdown();
+        assert!(
+            picked_up,
+            "a restarted node was given the config captured at startup, not the \
+             config in the database"
         );
     }
 
