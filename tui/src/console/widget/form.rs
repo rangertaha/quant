@@ -75,6 +75,30 @@ impl Field {
         self.spec.label.as_deref().unwrap_or(&self.spec.id)
     }
 
+    /// One key into this field, whatever kind it is.
+    ///
+    /// The three shapes answer different keys — text takes characters and the
+    /// readline edits, a choice takes left/right, a toggle takes space — and a
+    /// caller that had to know which is a caller re-implementing this match.
+    pub fn handle_key(&mut self, k: &crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode as K;
+        match &mut self.input {
+            Input::Text(t) => {
+                t.handle_key(k);
+            }
+            Input::Toggle(b) => {
+                if matches!(k.code, K::Char(' ') | K::Left | K::Right) {
+                    *b = !*b;
+                }
+            }
+            Input::Choice(s) => match k.code {
+                K::Left => s.cycle(-1),
+                K::Right | K::Char(' ') => s.cycle(1),
+                _ => {}
+            },
+        }
+    }
+
     /// Is this field unanswered?
     pub fn is_blank(&self) -> bool {
         match &self.input {

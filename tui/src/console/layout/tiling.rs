@@ -730,6 +730,14 @@ struct ConfigEdit {
     /// from the registry every frame would draw fine and lose the highlight the
     /// moment a feed ticked.
     nodes: super::super::paint::ui::Menu,
+    /// The param being edited, and the field holding what has been typed.
+    ///
+    /// One at a time: a form where several rows are half-edited has no answer
+    /// to "what does Enter commit". The index is into the node's DECLARED
+    /// params, so a manifest that changes under an open editor cannot leave the
+    /// buffer attached to a different setting than the one on screen — the
+    /// index is re-checked against the list when it commits.
+    editing: Option<(usize, super::super::widget::form::Field)>,
 }
 
 impl ConfigEdit {
@@ -744,6 +752,7 @@ impl ConfigEdit {
             follow: false,
             picker: super::super::widget::config::Picker::default(),
             nodes: super::super::paint::ui::Menu::default(),
+            editing: None,
         }
     }
 }
@@ -2857,6 +2866,119 @@ impl App {
         (params, values)
     }
 
+    /// Is a param being typed into?
+    fn config_editing_param(&self) -> bool {
+        self.focused_config().is_some_and(|c| c.editing.is_some())
+    }
+
+    /// One key, with a param field open.
+    ///
+    /// `Enter` commits and SAVES; `Esc` abandons what was typed and leaves the
+    /// stored answer alone. Anything else goes to the field.
+    fn param_edit_key(&mut self, k: &KeyEvent) -> bool {
+        use crossterm::event::KeyCode as K;
+        match k.code {
+            K::Esc => {
+                if let Some(c) = self.focused_config_mut() {
+                    c.editing = None;
+                }
+                self.dirty = true;
+                true
+            }
+            K::Enter => {
+                let taken = self.focused_config_mut().and_then(|c| c.editing.take());
+                if let Some((_, field)) = taken {
+                    self.save_param(&field);
+                }
+                self.dirty = true;
+                true
+            }
+            _ => {
+                if let Some(c) = self.focused_config_mut() {
+                    if let Some((_, field)) = c.editing.as_mut() {
+                        field.handle_key(k);
+                    }
+                }
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
+    /// Open the field for the param under the cursor.
+    fn edit_param(&mut self) -> bool {
+        let Some(target) = self.config_target() else {
+            return false;
+        };
+        let (_, config) = self.pane_config(target);
+        let (params, values) = self.node_settings(&config);
+        let row = self.focused_config().map_or(0, |c| c.row);
+        let Some(spec) = params.get(row) else {
+            return false;
+        };
+        // Pre-filled with what it is RUNNING with — the stored answer, else the
+        // declared default. A field that opened empty would invite an operator
+        // to retype a value that was already right, or to commit a blank.
+        let mut spec = spec.clone();
+        if let Some(v) = values.get(&spec.id) {
+            spec.default = Some(v.clone());
+        }
+        let field = super::super::widget::form::Field::new(&spec);
+        if let Some(c) = self.focused_config_mut() {
+            c.editing = Some((row, field));
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Write one answer to the database, and tell a running node about it.
+    ///
+    /// **Saved and DELIVERED.** The manager sends a node its config when it
+    /// starts, so a value stored while the node is already running would not
+    /// reach it until a restart — and an operator who set a rate and saw
+    /// nothing change would reasonably conclude the form does not work. What
+    /// each half did is reported, because "stored" and "stored and applied" are
+    /// different facts.
+    fn save_param(&mut self, field: &super::super::widget::form::Field) {
+        let Some(target) = self.config_target() else {
+            return;
+        };
+        let (_, config) = self.pane_config(target);
+        let Some(node) = super::super::widget::feed::node_of(&config) else {
+            return;
+        };
+        let (_, mut values) = self.node_settings(&config);
+        let id = field.spec.id.clone();
+        // A field cleared to nothing REMOVES the answer rather than storing an
+        // empty one, so the manifest's default applies again. Storing `""`
+        // would overwrite a default with nothing, which is not what clearing a
+        // box means.
+        if field.is_blank() {
+            values.remove(&id);
+        } else {
+            values.insert(id.clone(), field.value());
+        }
+        let stored = super::super::widget::store::Store::open(&crate::client::paths::config_dir())
+            .and_then(|s| s.save_node_config(&node, &serde_json::Value::Object(values.clone())));
+        if let Err(e) = stored {
+            self.say(format!("could not save: {e}"), Severity::Error);
+            return;
+        }
+        let line = serde_json::json!({
+            "id": format!("config-{id}"),
+            "event": "config.set",
+            "data": values,
+        });
+        match self.node_inboxes.send(&node, &line) {
+            Ok(()) => self.say(format!("{id} saved and sent to {node}"), Severity::Ok),
+            // Not an error: a node that is not running will be started with it.
+            Err(_) => self.say(
+                format!("{id} saved — {node} gets it when it next starts"),
+                Severity::Ok,
+            ),
+        }
+    }
+
     /// Is the focused editor still on its opening question?
     ///
     /// One answer, read by the key path and the draw path, so what the keys
@@ -3054,6 +3176,13 @@ impl App {
             self.dirty = true;
             return true;
         }
+        // **A PARAM BEING EDITED OWNS THE KEYS.** Everything else on this
+        // screen is navigation, and a tab mnemonic firing out of a half-typed
+        // value is the class `no_shortcut_fires_while_anything_owns_the_keyboard`
+        // exists to catch.
+        if self.config_editing_param() {
+            return self.param_edit_key(k);
+        }
         let c = self.focused_config_mut().expect("just checked");
         let consumed = match k.code {
             // Closing goes through the `config` ACTION, which closes
@@ -3160,6 +3289,11 @@ impl App {
             }
             K::Char('-') => {
                 self.config_step_interval(-1);
+                true
+            }
+            // Enter on PARAMS opens the field for the row under the cursor.
+            K::Enter if c.tab == Tab::Params => {
+                self.edit_param();
                 true
             }
             // Enter on the SOURCE tab drops the node list down.
@@ -6108,6 +6242,11 @@ impl App {
                 params: &node_params,
                 values: &node_values,
                 param_row: self.configs.get(&pane).map_or(0, |c| c.row),
+                param_edit: self
+                    .configs
+                    .get(&pane)
+                    .and_then(|c| c.editing.as_ref())
+                    .map(|(i, f)| (*i, f.shown())),
                 pick_node: super::super::widget::kind::takes_a_feed(&title) && node.is_none(),
                 nodes: self
                     .configs
@@ -7197,6 +7336,19 @@ mod tests {
     /// one level down — the same shape the running console has.
     fn workspace(inner: Tile) -> Tile {
         Tile::split(SplitLayout::Tabbed, vec![inner])
+    }
+
+    /// A config directory that lives for the whole test PROCESS.
+    ///
+    /// `set_config_dir` is process-wide and takes the first answer, and a
+    /// `TempDir` deletes itself on drop — so the first test to claim it left
+    /// every later one pointing at a directory that no longer existed. Passing
+    /// alone and failing in the suite is exactly that shape.
+    fn shared_test_config_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("quantui-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = crate::client::paths::set_config_dir(dir);
+        crate::client::paths::config_dir()
     }
 
     /// Give the focused config editor a node, so it draws the full editor.
@@ -11346,6 +11498,85 @@ mod tests {
             app.configs.get(&pane).map(|c| c.scroll),
             Some(40),
             "a frame that could not draw threw the operator's position away"
+        );
+    }
+
+    /// **Editing a param writes it to the database.**
+    ///
+    /// The form is only a picture of settings unless what is typed is stored
+    /// and reaches the node. `Enter` opens the field, typing edits it, `Enter`
+    /// commits — and a field cleared to nothing REMOVES the answer so the
+    /// manifest's default applies again, rather than storing an empty string
+    /// over it.
+    #[test]
+    fn editing_a_param_saves_it_to_the_database() {
+        use crate::console::widget::store::Store;
+        use crate::node::schema::Schema;
+
+        let cfg_dir = shared_test_config_dir();
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "m",
+            "tags": [{"id": "k"}],
+            "fields": [{"id": "v", "type": "integer"}],
+            "params": [{ "id": "rate", "type": "integer", "default": 20 }],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("cfgnode", schema).expect("declared");
+        }
+        let _ = frame(&mut app, 140, 24);
+        let subject = app.focused_pane().map(Tile::id).expect("a pane");
+        app.set_leaf_config(subject, &serde_json::json!({ "node": "cfgnode" }));
+        app.do_action("config", None);
+        app.handle_key(key(KeyCode::Char('P'), false));
+
+        // Enter opens the field, pre-filled with what it is running with.
+        app.handle_key(key(KeyCode::Enter, false));
+        let f = frame(&mut app, 140, 24);
+        assert!(f.contains("editing"), "the field did not open:\n{f}");
+
+        // Clear it and type a new value.
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Backspace, false));
+        }
+        for c in "200".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+
+        let stored = Store::open(&cfg_dir)
+            .expect("the store opens")
+            .node_config("cfgnode")
+            .expect("read")
+            .expect("a row was written");
+        assert_eq!(
+            stored.get("rate").and_then(|v| v.as_i64()),
+            Some(200),
+            "the typed value did not reach the database: {stored}"
+        );
+
+        // CLEARING removes the answer, so the declared default applies again —
+        // rather than storing "" over it.
+        app.handle_key(key(KeyCode::Enter, false));
+        for _ in 0..8 {
+            app.handle_key(key(KeyCode::Backspace, false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        let stored = Store::open(&cfg_dir)
+            .expect("opens")
+            .node_config("cfgnode")
+            .expect("read")
+            .expect("row");
+        assert!(
+            stored.get("rate").is_none(),
+            "clearing stored an empty value over the default: {stored}"
         );
     }
 

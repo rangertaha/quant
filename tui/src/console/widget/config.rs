@@ -519,6 +519,12 @@ pub struct View<'a> {
     pub values: &'a serde_json::Map<String, Value>,
     /// Which param row the cursor is on, for the PARAMS tab.
     pub param_row: usize,
+    /// The param being typed into, and what is in the buffer.
+    ///
+    /// Drawn in place of that row's stored value, with a caret — the console
+    /// hides the terminal cursor and draws its own only where something is
+    /// being typed, so a box holding text and no caret reads as "not editable".
+    pub param_edit: Option<(usize, String)>,
     /// Ask which node, before anything else.
     ///
     /// True only for a pane that CAN draw a feed and has not been pointed at
@@ -921,6 +927,7 @@ fn render_params(f: &mut Frame, theme: &Theme, v: &View, body: Rect) -> usize {
     for (i, p) in v.params.iter().enumerate() {
         let marked = v.side == Some(Side::Body) && i == v.param_row;
         let label = p.label.as_deref().unwrap_or(&p.id);
+        let editing = v.param_edit.as_ref().filter(|(j, _)| *j == i);
         let stored = v.values.get(&p.id);
         let shown = stored
             .or(p.default.as_ref())
@@ -938,6 +945,14 @@ fn render_params(f: &mut Frame, theme: &Theme, v: &View, body: Rect) -> usize {
             "default"
         } else {
             "unset"
+        };
+        // A field OPEN shows the buffer and a caret in place of the stored
+        // value: the console hides the terminal cursor and draws its own only
+        // where something is being typed, so a row holding text and no caret
+        // reads as "not editable".
+        let (shown, origin) = match editing {
+            Some((_, buf)) => (format!("{buf}\u{258c}"), "editing"),
+            None => (shown, origin),
         };
         lines.push(Line::from(vec![
             Span::styled(if marked { " \u{25b8} " } else { "   " }, theme.focus()),
@@ -1800,7 +1815,7 @@ pub fn tab_keys(tab: Tab) -> KeyTable {
         // `j k` only. Editing a param is not built yet, and a status row that
         // named `Enter` would be advertising a key nothing answers — the exact
         // thing this table and its two class tests exist to prevent.
-        Tab::Params => &[("j k", "move")],
+        Tab::Params => &[("j k", "move"), ("Enter", "edit")],
         Tab::Actions => &[("Space", "switch on/off"), ("j k", "move"), ("d", "delete")],
         // The tab that IS the key list has no keys of its own to name.
         Tab::Keymap => &[],
@@ -2305,6 +2320,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",
@@ -2366,6 +2382,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2411,6 +2428,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2458,6 +2476,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -2786,6 +2805,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -3133,6 +3153,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "position",
@@ -3376,6 +3397,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",
@@ -3593,6 +3615,7 @@ mod tests {
                 params: &[],
                 values: &empty_values,
                 param_row: 0,
+                param_edit: None,
                 pick_node: false,
                 nodes: &empty_menu,
                 title: "bots",

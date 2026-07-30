@@ -724,6 +724,19 @@ fn set_state(status: &Arc<Mutex<Status>>, state: State) {
 mod tests {
     use super::*;
 
+    /// A config directory that lives for the whole test PROCESS.
+    ///
+    /// `set_config_dir` is process-wide and takes the first answer, and a
+    /// `TempDir` deletes itself on drop — so the first test to claim it left
+    /// every later one pointing at a directory that no longer existed. Passing
+    /// alone and failing in the suite is exactly that shape.
+    fn shared_test_config_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("quantui-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = crate::client::paths::set_config_dir(dir);
+        crate::client::paths::config_dir()
+    }
+
     /// A node, as a shell one-liner. `task-manager.md` step 1 says the process
     /// half is tested with `sh -c`, and it is right: it needs no fixture file,
     /// no interpreter to be installed, and it can be made to fail on purpose.
@@ -1188,10 +1201,8 @@ mod tests {
     fn a_node_is_started_with_the_config_saved_in_the_store() {
         use crate::console::widget::store::Store;
 
-        let dir = tempfile::tempdir().expect("a temp dir");
-        crate::client::paths::set_config_dir(dir.path().to_path_buf());
-
-        let store = Store::open(dir.path()).expect("the store opens");
+        let cfg = shared_test_config_dir();
+        let store = Store::open(&cfg).expect("the store opens");
         store
             .save_node_config("echo", &serde_json::json!({ "rate": 200, "slug": "abc" }))
             .expect("saved");
