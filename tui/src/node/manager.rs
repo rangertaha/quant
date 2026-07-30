@@ -1052,6 +1052,58 @@ mod tests {
         }
     }
 
+    /// **Four services at once, each landing on its own topic.**
+    ///
+    /// A thread per node and a topic per manifest, so nothing is shared but the
+    /// bus lock — which is held for exactly one landing at a time. Four is
+    /// arbitrary; what the test pins is that the count is not one, that the
+    /// topics do not collide, and that a node's points go to ITS topic and no
+    /// other. A supervisor that worked for a single feed and mixed two is a
+    /// failure mode you only find with more than one running.
+    #[test]
+    fn four_services_run_at_once_and_keep_their_topics_apart() {
+        let mut m = manager();
+        let bus = Arc::clone(m.bus());
+        for i in 0..4 {
+            let schema = format!(
+                r#"{{"event":"schema","data":{{"measurement":"m{i}","tags":[{{"id":"k"}}],"fields":[{{"id":"v","type":"integer"}}]}}}}"#
+            );
+            // Each emits a different NUMBER of series, so a point landing on the
+            // wrong topic shows up as a count that does not match.
+            let mut script = format!("echo '{schema}'");
+            for j in 0..=i {
+                script.push_str(&format!(
+                    "; echo '{{\"event\":\"t\",\"data\":{{\"tags\":{{\"k\":\"{j}\"}},\"fields\":{{\"v\":{j}}},\"time\":1}}}}'"
+                ));
+            }
+            // A SERVICE, so it stays up: the point is four things running at
+            // the same time, not four that have each already finished.
+            script.push_str("; while true; do sleep 1; done");
+            m.start(&format!("n{i}"), &sh(&script, Kind::Service));
+        }
+
+        let landed = eventually(|| {
+            bus.lock()
+                .map(|b| {
+                    (0..4).all(|i| {
+                        b.topic(&format!("n{i}.m{i}"))
+                            .is_some_and(|t| t.series_len() == i + 1)
+                    })
+                })
+                .unwrap_or(false)
+        });
+        let statuses = m.statuses();
+        m.shutdown();
+
+        assert!(landed, "four feeds did not all arrive: {statuses:?}");
+        for (name, _, s) in &statuses {
+            assert_eq!(s.rejected, 0, "{name} had something refused: {:?}", s.last);
+            assert_eq!(s.noise, 0, "{name} wrote noise: {:?}", s.last);
+            assert_eq!(s.state, State::Running, "{name} is not running");
+        }
+        assert_eq!(statuses.len(), 4);
+    }
+
     /// Backoff grows and then stops growing.
     #[test]
     fn backoff_is_exponential_and_capped() {

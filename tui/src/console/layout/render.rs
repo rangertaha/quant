@@ -159,6 +159,8 @@ pub(crate) struct Ctx<'a> {
     feed: Option<&'a crate::node::bus::Bus>,
     /// Which row each pane's cursor is on, and the menu open on one of them.
     cursor: Option<&'a std::collections::BTreeMap<u64, usize>>,
+    /// Which COLUMN each pane's cursor is on — what `dd` would delete.
+    col: Option<&'a std::collections::BTreeMap<u64, usize>>,
     menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
     /// Whether the focused pane is really where the keyboard is. A cursor drawn
     /// in a pane an overlay has taken the keys from says the arrows will move
@@ -177,6 +179,7 @@ impl<'a> Ctx<'a> {
             tabs: None,
             feed: None,
             cursor: None,
+            col: None,
             menu: None,
             menu_live: false,
         }
@@ -186,10 +189,12 @@ impl<'a> Ctx<'a> {
     pub(crate) fn rows_of(
         mut self,
         cursor: &'a std::collections::BTreeMap<u64, usize>,
+        col: &'a std::collections::BTreeMap<u64, usize>,
         menu: Option<&'a super::super::widget::rowmenu::RowMenu>,
         live: bool,
     ) -> Ctx<'a> {
         self.cursor = Some(cursor);
+        self.col = Some(col);
         self.menu = menu;
         self.menu_live = live;
         self
@@ -547,7 +552,8 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         let bound = feed::bind(bus, &config);
         match bound.topic().and_then(|t| bus.topic(t).map(|top| (t, top))) {
             Some((name, topic)) => {
-                let mut rows = feed::rows(topic);
+                let cols = feed::columns(topic, &config);
+                let mut rows = feed::rows(topic, &cols);
                 // THE CURSOR ROW, toned. `render_rows` paints a uniformly-toned
                 // row as one continuous bar, which is what makes a selection
                 // read as a selection rather than as coloured text.
@@ -568,6 +574,23 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                             cell.tone = super::super::paint::row::Tone::Focus;
                         }
                     }
+                }
+                // THE COLUMN CURSOR, marked on the header alone.
+                //
+                // The header rather than the whole column, deliberately:
+                // `render_rows` paints a uniformly-toned row as one continuous
+                // bar, so toning one cell of the cursor ROW differently would
+                // break that bar and the row cursor would stop reading as a
+                // selection. The header says which column `dd` takes, which is
+                // what the operator needs to know before pressing it.
+                let col_at = cx
+                    .col
+                    .and_then(|c| c.get(id))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(cols.len().saturating_sub(1));
+                if let Some(cell) = rows.first_mut().and_then(|h| h.cells.get_mut(col_at)) {
+                    cell.tone = super::super::paint::row::Tone::Focus;
                 }
                 // One row is the header alone: the shape is known and no point
                 // has landed. That is a real state — a node that declared and
@@ -614,25 +637,35 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             // work. An UNBOUND pane says nothing here and falls through to the
             // placeholder below — it never asked for anything.
             None => {
-                let say = match &bound {
-                    feed::Bound::Missing(why) => Some((*why).to_string()),
+                let lines: Vec<Line> = match &bound {
+                    feed::Bound::Missing(why) => vec![Line::styled(
+                        format!("{} — {why}", widget.kind),
+                        theme.muted(),
+                    )],
                     // Feeds ARE running; the console is declining to guess
-                    // which. Naming them makes the message actionable — the
-                    // config editor's source picker writes exactly this key.
-                    feed::Bound::Ambiguous(names) => Some(format!(
-                        "several feeds — set `topic` to one of: {}",
-                        names.join(", ")
-                    )),
-                    _ => None,
-                };
-                if let Some(why) = say {
-                    f.render_widget(
-                        Paragraph::new(Line::styled(
-                            format!("{} — {why}", widget.kind),
+                    // which. ONE PER LINE, because with four running the
+                    // comma-separated form ran off the pane edge and the
+                    // operator could not read the very choices they were being
+                    // asked to make. A list you cannot finish reading is not an
+                    // instruction.
+                    feed::Bound::Ambiguous(names) => {
+                        let mut v = vec![Line::styled(
+                            format!("{} — several feeds are running:", widget.kind),
                             theme.muted(),
-                        )),
-                        inner,
-                    );
+                        )];
+                        v.extend(names.iter().map(|n| {
+                            Line::from(vec![
+                                Span::styled("  ", theme.muted()),
+                                Span::styled(n.clone(), Style::default().fg(theme.accent)),
+                            ])
+                        }));
+                        v.push(Line::styled("  set `topic` to one of these", theme.muted()));
+                        v
+                    }
+                    _ => Vec::new(),
+                };
+                if !lines.is_empty() {
+                    f.render_widget(Paragraph::new(lines), inner);
                     return;
                 }
             }
@@ -754,12 +787,9 @@ fn render_row_menu(
     // Wide enough for the longest label and its source, and never more than
     // half the pane: a menu that covered the rows it was opened from would hide
     // the row the operator is acting on.
-    let widest = labels
-        .iter()
-        .zip(details.iter())
-        .map(|(l, d)| super::super::paint::text::cols(l) + super::super::paint::text::cols(d) + 6)
-        .max()
-        .unwrap_or(12) as u16;
+    // What the list needs to show every option IN FULL, worked out by the
+    // component that draws it rather than guessed at here.
+    let widest = super::super::paint::ui::dropdown_width(&labels, &details);
     // Through the shared clamp: `Ord::clamp` panics when the bounds cross, and
     // a pane narrower than the floor makes them cross.
     let w = crate::clamped(widest, 12, body.width.saturating_sub(2).max(12)).min(body.width);

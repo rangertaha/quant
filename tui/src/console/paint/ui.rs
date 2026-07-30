@@ -1002,6 +1002,28 @@ impl Select {
     }
 }
 
+/// How wide a [`dropdown`] must be to show every option in full.
+///
+/// **Sizing belongs beside drawing.** The box is the caller's to place, but what
+/// has to fit in it is this module's arithmetic — the tick, the gap, the detail
+/// column, the scrollbar and the frame — and a caller guessing at that gets it
+/// wrong in one direction or the other. It did: the row menu added a hand-picked
+/// eight columns of slack, which was generous for a long label and, once the
+/// labels became one word, narrow enough to trip the rule below that drops the
+/// detail column on a cramped box. The menu simply stopped saying which node an
+/// action came from, and nothing was obviously broken.
+///
+/// Measured in COLUMNS, so a wide glyph counts as the two cells it occupies.
+pub fn dropdown_width(options: &[String], details: &[String]) -> u16 {
+    let widest = |v: &[String]| v.iter().map(|s| super::text::cols(s)).max().unwrap_or(0);
+    let label = widest(options);
+    let detail = widest(details);
+    // The tick and its space, the label, two columns of gap before the detail,
+    // the scrollbar, and the frame's two.
+    let inner = 2 + label + if detail > 0 { detail + 2 } else { 0 } + 1;
+    (inner + 2).min(u16::MAX as usize) as u16
+}
+
 /// A dropped-down LIST, drawn into `area`, highlight marked, windowed.
 ///
 /// **The one positioned list in the console.** The config editor's source
@@ -1125,6 +1147,54 @@ pub fn dropdown(
         hits.push((area.x, area.x + area.width.saturating_sub(1), y, idx));
     }
     hits
+}
+
+#[cfg(test)]
+mod dropdown_tests {
+    use super::*;
+
+    /// **A box sized by `dropdown_width` shows every option in full.**
+    ///
+    /// Both halves matter. Too narrow and the label is truncated — a row you
+    /// cannot identify. Slightly too narrow and the DETAIL silently disappears
+    /// instead, which is worse, because nothing looks broken: the menu simply
+    /// stops saying where each option came from. That is exactly what happened
+    /// when the labels became one word and a hand-picked slack of eight columns
+    /// stopped being enough.
+    #[test]
+    fn the_width_fits_the_longest_label_and_its_detail() {
+        let opts: Vec<String> = ["Pause", "Resume", "Shock every price"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let dets: Vec<String> = ["gen", "gen", "gen"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let w = dropdown_width(&opts, &dets);
+        // The inner width the renderer will have, after the frame.
+        let inner = w - 2;
+        let longest = super::super::text::cols("Shock every price");
+        let detail = super::super::text::cols("gen");
+        assert!(
+            (inner as usize) > 2 + longest + 2 + detail,
+            "a box of {w} does not fit `Shock every price` plus its detail"
+        );
+        // And it is not wildly generous — a menu twice as wide as it needs to
+        // be covers the rows it was opened from.
+        assert!(
+            (inner as usize) <= 2 + longest + 2 + detail + 3,
+            "a box of {w} is far wider than it needs to be"
+        );
+    }
+
+    /// With no details, none of that column is reserved.
+    #[test]
+    fn no_details_means_no_detail_column() {
+        let opts: Vec<String> = ["Pause"].iter().map(|s| s.to_string()).collect();
+        let none: Vec<String> = vec![String::new()];
+        assert!(dropdown_width(&opts, &none) < dropdown_width(&opts, &["gen".to_string()]));
+    }
 }
 
 /// A **form**: an ordered set of focusable rows with a moving selection.

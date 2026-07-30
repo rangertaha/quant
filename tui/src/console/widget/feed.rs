@@ -117,26 +117,86 @@ pub fn bind(bus: &Bus, config: &serde_json::Value) -> Bound {
     }
 }
 
-/// The header row: the tag columns, then the field columns, as DECLARED.
+/// Every column a topic could draw, in DECLARED order: tags, then fields.
+///
+/// Declared rather than sorted: a node author puts `px` before `volume` for a
+/// reason, and re-sorting a manifest alphabetically throws away the one piece of
+/// layout information the node gave us.
+pub fn all_columns(topic: &Topic) -> Vec<String> {
+    topic
+        .schema
+        .tags
+        .iter()
+        .map(|t| t.id.clone())
+        .chain(
+            topic
+                .schema
+                .fields
+                .iter()
+                .filter(|f| f.visible)
+                .map(|f| f.id.clone()),
+        )
+        .collect()
+}
+
+/// The columns THIS pane draws, in the order it draws them.
+///
+/// A pane's own `columns` key when it has one, else everything the manifest
+/// declares. That key is what the column operations write: deleting one drops it
+/// from the list, and yanking and pasting move it.
+///
+/// **Filtered against the manifest every time.** A stored order outlives the
+/// schema that produced it — a node upgraded, a field renamed or dropped — and a
+/// column the topic no longer has cannot be drawn. Dropping it quietly is right
+/// here: the pane keeps the rest of the operator's arrangement instead of
+/// falling back to the default and discarding all of it.
+///
+/// An order that ends up EMPTY falls back to the full set, because a table with
+/// no columns is not a view of anything and there would be no way to get one
+/// back with the keyboard.
+pub fn columns(topic: &Topic, config: &serde_json::Value) -> Vec<String> {
+    let all = all_columns(topic);
+    let chosen: Vec<String> = config
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|c| all.iter().any(|k| k == c))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if chosen.is_empty() {
+        all
+    } else {
+        chosen
+    }
+}
+
+/// Is this column a tag (part of the row's identity) or a field?
+fn is_tag(topic: &Topic, id: &str) -> bool {
+    topic.schema.tags.iter().any(|t| t.id == id)
+}
+
+/// The header row, in the order the pane draws its columns.
 ///
 /// Declared order rather than sorted: a node author puts `px` before `volume`
 /// for a reason, and re-sorting a manifest alphabetically throws away the one
 /// piece of layout information the node gave us.
-fn header(topic: &Topic) -> Row {
-    let mut cells: Vec<Cell> = topic
-        .schema
-        .tags
+fn header(topic: &Topic, cols: &[String]) -> Row {
+    let cells: Vec<Cell> = cols
         .iter()
-        .map(|t| Cell::text(t.id.to_uppercase()).toned(Tone::Muted))
+        .map(|id| {
+            let numeric = topic.schema.field(id).is_some_and(|f| f.ty.is_numeric());
+            let c = if numeric {
+                Cell::num(id.to_uppercase())
+            } else {
+                Cell::text(id.to_uppercase())
+            };
+            c.toned(Tone::Muted)
+        })
         .collect();
-    cells.extend(topic.schema.fields.iter().filter(|f| f.visible).map(|f| {
-        let c = if f.ty.is_numeric() {
-            Cell::num(f.id.to_uppercase())
-        } else {
-            Cell::text(f.id.to_uppercase())
-        };
-        c.toned(Tone::Muted)
-    }));
     Row {
         // Not a series key any point can collide with — a header that shared a
         // key with a row would be selectable as one.
@@ -172,22 +232,23 @@ fn show(v: &FieldValue) -> String {
 /// A field a point does not carry draws EMPTY, not zero. An absent strike on an
 /// equity is not a strike of nought, and the difference is one a trader reads
 /// off the screen without thinking about it.
-pub fn rows(topic: &Topic) -> Vec<Row> {
-    let mut out = vec![header(topic)];
+pub fn rows(topic: &Topic, cols: &[String]) -> Vec<Row> {
+    let mut out = vec![header(topic, cols)];
     for (key, p) in topic.latest() {
-        let mut cells: Vec<Cell> = topic
-            .schema
-            .tags
+        let cells: Vec<Cell> = cols
             .iter()
-            .map(|t| Cell::text(p.tags.get(&t.id).cloned().unwrap_or_default()))
+            .map(|id| {
+                if is_tag(topic, id) {
+                    return Cell::text(p.tags.get(id).cloned().unwrap_or_default());
+                }
+                let numeric = topic.schema.field(id).is_some_and(|f| f.ty.is_numeric());
+                match p.fields.get(id) {
+                    Some(v) if numeric => Cell::num(show(v)),
+                    Some(v) => Cell::text(show(v)),
+                    None => Cell::text(String::new()),
+                }
+            })
             .collect();
-        cells.extend(topic.schema.fields.iter().filter(|f| f.visible).map(|f| {
-            match p.fields.get(&f.id) {
-                Some(v) if f.ty.is_numeric() => Cell::num(show(v)),
-                Some(v) => Cell::text(show(v)),
-                None => Cell::text(String::new()),
-            }
-        }));
         out.push(Row {
             key: key.clone(),
             cells,
@@ -244,7 +305,7 @@ mod tests {
     fn the_header_is_the_declared_shape() {
         let b = bus_with(&[("A", serde_json::json!({"px": "1.5"}))]);
         let t = b.topic("gen.market").expect("declared");
-        let h = &rows(t)[0];
+        let h = &rows(t, &all_columns(t))[0];
         let names: Vec<&str> = h.cells.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(
             names,
@@ -262,7 +323,7 @@ mod tests {
     fn an_absent_field_is_blank_and_not_a_zero() {
         let b = bus_with(&[("A", serde_json::json!({"px": "1.5", "name": "Acme"}))]);
         let t = b.topic("gen.market").expect("declared");
-        let r = &rows(t)[1];
+        let r = &rows(t, &all_columns(t))[1];
         let cells: Vec<&str> = r.cells.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(cells, vec!["A", "1.5", "Acme", ""], "strike is blank");
     }
@@ -276,7 +337,7 @@ mod tests {
         let exact = "123456789012345678.123456789";
         let b = bus_with(&[("A", serde_json::json!({ "px": exact }))]);
         let t = b.topic("gen.market").expect("declared");
-        let r = &rows(t)[1];
+        let r = &rows(t, &all_columns(t))[1];
         assert_eq!(
             r.cells[1].text, exact,
             "a decimal went through a float on the way to the screen"
@@ -292,7 +353,7 @@ mod tests {
             ("B", serde_json::json!({"px": "2"})),
         ]);
         let t = b.topic("gen.market").expect("declared");
-        let out = rows(t);
+        let out = rows(t, &all_columns(t));
         assert_eq!(out.len(), 3, "a header and two rows");
         assert!(
             out[1].key.contains("A") && out[2].key.contains("B"),
