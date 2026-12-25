@@ -13,8 +13,13 @@ jobs:
   docs:
     name: docs consistency
     runs-on: ubuntu-latest
+    outputs:
+      crate: ${{ steps.crate.outputs.found }}
     steps:
       - uses: actions/checkout@v4
+
+      - id: crate
+        run: test ! -f Cargo.toml || echo found=true >> "$GITHUB_OUTPUT"
 
       - name: Fences, status codes, links, stale references
         run: make docs-check
@@ -25,7 +30,8 @@ jobs:
   check:
     name: fmt · clippy · test
     runs-on: ubuntu-latest
-    if: hashFiles('Cargo.toml') != ''
+    needs: docs
+    if: needs.docs.outputs.crate == 'true'
     steps:
       - uses: actions/checkout@v4
 
