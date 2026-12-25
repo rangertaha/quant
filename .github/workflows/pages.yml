@@ -3,15 +3,9 @@ name: API reference (GitHub Pages)
 # Publishes the OpenAPI reference (docs/api/openapi.yaml) as a Redoc site.
 #
 # One-time setup: repo Settings → Pages → Source = "GitHub Actions".
-# After that this deploys on every push to main that touches the spec, and can
-# be run by hand from the Actions tab (workflow_dispatch).
+# After that, run it by hand from the Actions tab to deploy.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "docs/api/openapi.yaml"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
