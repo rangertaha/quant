@@ -54,7 +54,7 @@ fn on_command(ctx, cmd) {         // optional — operator commands
 
 ### Runnable examples
 
-Two verified strategies live in [`strategies/`](../strategies/); both are what
+Two verified strategies live in [`strategies/`](../../../strategies/); both are what
 `docs/quickstart.md` runs against real data.
 
 **`btc_sma.rhai`** — the minimal bot. All-or-nothing on an SMA crossover:
